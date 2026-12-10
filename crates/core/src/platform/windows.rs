@@ -224,7 +224,8 @@ pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
         Err(e) => return Err(e),
     }
     let mut file = create_new_no_follow(link)?;
-    file.write_all(target.to_string_lossy().as_bytes())
+    file.write_all(target.to_string_lossy().as_bytes())?;
+    file.sync_all()
 }
 
 const ERROR_INVALID_FUNCTION: i32 = 1;

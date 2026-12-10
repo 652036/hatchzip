@@ -2188,6 +2188,19 @@ pub(crate) fn make_links(links: &[Link], out: &Path) -> Result<()> {
         .filter_map(|link| make_link(link, out).err().map(|e| (link, e)))
         .collect();
     if failed.is_empty() {
+        if !links.is_empty() {
+            // A completed journal may skip these links, including folders created for them.
+            platform::sync_batch(out).context("flushing created links to disk")?;
+            if platform::SYNC_EACH_FILE {
+                let dirs: HashSet<_> = links
+                    .iter()
+                    .flat_map(|link| link.path.ancestors().skip(1))
+                    .collect();
+                for dir in dirs {
+                    fsutil::sync_dir(&out.join(dir))?;
+                }
+            }
+        }
         return Ok(());
     }
     let mut msg = match failed.len() {
@@ -2254,7 +2267,11 @@ fn copy_link_target(target: &Path, path: &Path) -> io::Result<()> {
     if let Ok(modified) = metadata.modified() {
         dst.set_modified(modified)?;
     }
-    dst.set_permissions(metadata.permissions())
+    dst.set_permissions(metadata.permissions())?;
+    if platform::SYNC_EACH_FILE {
+        dst.sync_all()?;
+    }
+    Ok(())
 }
 
 /// The first folder on the way to `rel` inside `out` that is really a link.
@@ -2554,6 +2571,22 @@ mod tests {
         assert_eq!(copy_meta.modified()?, target_meta.modified()?);
         assert!(copy_meta.permissions().readonly());
         assert!(refuses_replacement);
+        Ok(())
+    }
+
+    #[test]
+    fn final_links_can_create_nested_folders() -> Result<()> {
+        let out = tempfile::tempdir()?;
+        fs::write(out.path().join("target"), b"archive contents")?;
+        let path = PathBuf::from("a/b/link");
+        let link = Link {
+            path: path.clone(),
+            target: PathBuf::from("target"),
+            hard: true,
+        };
+
+        make_links(&[link], out.path())?;
+        assert_eq!(fs::read(out.path().join(path))?, b"archive contents");
         Ok(())
     }
 
