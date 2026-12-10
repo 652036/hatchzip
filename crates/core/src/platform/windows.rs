@@ -213,9 +213,18 @@ pub fn apply_mode(_file: &File, _mode: Option<u32>) -> io::Result<()> {
 }
 
 /// Windows symlinks need admin rights or developer mode, so the target is
-/// stored in a small text file instead, the way Git does it.
+/// stored in a small text file instead, the way Git does it. Removing any
+/// existing entry first and creating with `create_new_no_follow` ensures a
+/// link or junction at `link` is never followed.
 pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
-    fs::write(link, target.to_string_lossy().as_bytes())
+    use std::io::Write;
+    match fs::symlink_metadata(link) {
+        Ok(_) => fs::remove_file(link)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = create_new_no_follow(link)?;
+    file.write_all(target.to_string_lossy().as_bytes())
 }
 
 const ERROR_INVALID_FUNCTION: i32 = 1;
@@ -555,5 +564,27 @@ mod tests {
             after >= before + (16 << 20),
             "free space stayed at {before} (now {after}) until the handle closed"
         );
+    }
+
+    #[test]
+    fn create_symlink_writes_target_and_refuses_directories() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-win-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let link = dir.join("link.txt");
+        super::create_symlink(&link, std::path::Path::new("target.txt")).unwrap();
+        assert_eq!(fs::read(&link).unwrap(), b"target.txt");
+
+        // Re-running on resume replaces the previous regular file safely.
+        super::create_symlink(&link, std::path::Path::new("next.txt")).unwrap();
+        assert_eq!(fs::read(&link).unwrap(), b"next.txt");
+
+        // A directory at the link path is refused rather than overwritten.
+        let folder = dir.join("folder");
+        fs::create_dir(&folder).unwrap();
+        assert!(super::create_symlink(&folder, std::path::Path::new("target.txt")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

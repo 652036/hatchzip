@@ -328,8 +328,11 @@ fn scan(solid: &dyn SolidStream, from: Option<&Resume>) -> Result<(Vec<Item>, Pr
                 }
                 items.push(item);
             }
-            Event::Data(d) => out += d.len() as u64,
-            Event::FileEnd => out += size.next_multiple_of(4096) - size,
+            Event::Data(d) => out = out.saturating_add(d.len() as u64),
+            Event::FileEnd => {
+                let pad = size.checked_next_multiple_of(4096).unwrap_or(u64::MAX) - size;
+                out = out.saturating_add(pad);
+            }
             Event::Point => {
                 let consumed = w
                     .point_byte()

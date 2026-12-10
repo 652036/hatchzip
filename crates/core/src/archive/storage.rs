@@ -71,32 +71,41 @@ impl Storage {
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
         let paths = volume_set(path)?;
         let mut parts = Vec::with_capacity(paths.len());
-        let mut start = 0;
+        let mut start: u64 = 0;
         for p in paths {
             let len = fs::metadata(&p)
                 .with_context(|| format!("reading {}", p.display()))?
                 .len();
+            let next = start
+                .checked_add(len)
+                .ok_or_else(|| anyhow!("{} is larger than HatchZip can address", p.display()))?;
             parts.push(Part {
                 path: p,
                 start,
                 len,
             });
-            start += len;
+            start = next;
         }
         Self::with_parts(parts, writable)
     }
 
     /// Reopens a set whose original layout was recorded in the journal.
     pub fn from_parts(recorded: &[(PathBuf, u64)], writable: bool) -> Result<Self> {
+        if recorded.is_empty() {
+            bail!("the journal records no archive volumes");
+        }
         let mut parts = Vec::with_capacity(recorded.len());
-        let mut start = 0;
+        let mut start: u64 = 0;
         for (path, len) in recorded {
+            let next = start
+                .checked_add(*len)
+                .ok_or_else(|| anyhow!("{} has an invalid volume length", path.display()))?;
             parts.push(Part {
                 path: path.clone(),
                 start,
                 len: *len,
             });
-            start += len;
+            start = next;
         }
         Self::with_parts(parts, writable)
     }
@@ -195,7 +204,9 @@ impl Storage {
 
     /// The archive's original length.
     pub fn original_len(&self) -> u64 {
-        self.parts.last().map_or(0, |p| p.start + p.len)
+        self.parts
+            .last()
+            .map_or(0, |p| p.start.saturating_add(p.len))
     }
 
     /// How much of the archive is still on disk, checking that what is left
@@ -395,9 +406,9 @@ impl Storage {
     /// shorter or longer than the bytes it stands for. Every other tail ends
     /// exactly at the archive's original end.
     pub fn reader(&self, tail: Option<Arc<Tail>>) -> Reader {
-        let len = tail
-            .as_ref()
-            .map_or(self.original_len(), |t| t.start + t.bytes.len() as u64);
+        let len = tail.as_ref().map_or(self.original_len(), |t| {
+            t.start.saturating_add(t.bytes.len() as u64)
+        });
         Reader {
             parts: self.parts.clone(),
             open: None,
@@ -612,7 +623,7 @@ impl Reader {
             Some(t) if self.pos >= t.start => {
                 let at = (self.pos - t.start) as usize;
                 let src = t.bytes.get(at..).unwrap_or(&[]);
-                let n = src.len().min(buf.len());
+                let n = (src.len().min(buf.len()) as u64).min(self.len - self.pos) as usize;
                 buf[..n].copy_from_slice(&src[..n]);
                 self.pos += n as u64;
                 return Ok(n);
@@ -988,6 +999,42 @@ mod tests {
         reads.reset();
         assert_eq!(reads.fraction(), None);
         drop(storage);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn from_parts_rejects_empty_and_overflowing_layouts() {
+        let dir =
+            std::env::temp_dir().join(format!("hatchzip-storage-overflow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("game.bin.001");
+        let p2 = dir.join("game.bin.002");
+        fs::write(&p1, b"abc").unwrap();
+        fs::write(&p2, b"def").unwrap();
+
+        assert!(Storage::from_parts(&[], false).is_err());
+        assert!(Storage::from_parts(&[(p1.clone(), u64::MAX), (p2.clone(), 1)], false).is_err());
+
+        // A valid boundary layout summing to u64::MAX is accepted without overflowing.
+        let valid = Storage::from_parts(&[(p1.clone(), u64::MAX - 3), (p2, 3)], false).unwrap();
+        assert_eq!(valid.original_len(), u64::MAX);
+
+        // Reader handles a Tail whose start + len would otherwise overflow u64.
+        let tail = Arc::new(Tail {
+            start: u64::MAX - 2,
+            bytes: vec![9; 10],
+        });
+        let mut r = valid.reader(Some(tail));
+        assert_eq!(r.seek(SeekFrom::End(0)).unwrap(), u64::MAX);
+        r.seek(SeekFrom::Start(u64::MAX - 2)).unwrap();
+        let mut out = [0u8; 8];
+        let n = r.read(&mut out).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(&out[..2], &[9, 9]);
+        assert_eq!(r.read(&mut out).unwrap(), 0);
+
+        drop(valid);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

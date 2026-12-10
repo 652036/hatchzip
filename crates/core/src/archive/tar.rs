@@ -30,39 +30,92 @@ struct Tar {
 
 pub fn open(storage: &Arc<Storage>, tail: Option<Arc<Tail>>) -> Result<Opened> {
     let resuming = tail.as_ref().map(|t| t.start);
-    let mut archive = ::tar::Archive::new(storage.reader(tail));
+    let mut reader = storage.reader(tail);
     let mut units = Vec::new();
     let mut entries = Vec::new();
-    let mut end = 0;
+    let mut end: u64 = 0;
+    let mut held = Vec::new();
 
-    for entry in archive
-        .entries_with_seek()
-        .context("reading the tar headers")?
-    {
-        let mut e = entry.context("reading the tar headers")?;
+    loop {
+        let mut block = [0u8; 512];
+        if !read_block(&mut reader, &mut block)? || block.iter().all(|b| *b == 0) {
+            break;
+        }
         // The unit starts where the previous entry ended, so any long-name
         // or pax records in between belong to it, and so does an entry that
         // is skipped.
         let start = end;
-        end = e
-            .size()
-            .checked_next_multiple_of(512)
-            .and_then(|n| n.checked_add(e.raw_file_position()))
+        held.clear();
+        held.extend_from_slice(&block);
+
+        // Cap long-name and pax records before handing them to the tar crate,
+        // matching compressed tar so an oversized header cannot exhaust memory.
+        while matches!(block[156], b'L' | b'K' | b'x') {
+            let size = ::tar::Header::from_byte_slice(&block)
+                .entry_size()
+                .context("reading the tar headers")?;
+            let padded = size
+                .checked_next_multiple_of(512)
+                .ok_or_else(|| anyhow!("reading the tar headers: an entry size is invalid"))?;
+            let next = (held.len() as u64)
+                .checked_add(padded)
+                .ok_or_else(|| anyhow!("reading the tar headers: an entry size is invalid"))?;
+            if next > super::targz::MAX_HEADER {
+                bail!("reading the tar headers: an entry's header records exceed 1 MiB");
+            }
+            let base = held.len();
+            held.resize(base + padded as usize, 0);
+            reader
+                .read_exact(&mut held[base..])
+                .context("reading the tar headers")?;
+            if !read_block(&mut reader, &mut block)? || block.iter().all(|b| *b == 0) {
+                bail!("reading the tar headers: a long-name or pax record has no entry after it");
+            }
+            held.extend_from_slice(&block);
+        }
+
+        if block[156] == b'S' {
+            let name = ::tar::Header::from_byte_slice(&block)
+                .path_bytes()
+                .into_owned();
+            bail!(
+                "'{}' is a sparse file, which is not supported",
+                String::from_utf8_lossy(&name)
+            );
+        }
+
+        let mut archive = ::tar::Archive::new(Cursor::new(&held));
+        let mut iter = archive.entries().context("reading the tar headers")?;
+        let mut e = iter
+            .next()
+            .ok_or_else(|| anyhow!("reading the tar headers: an entry is incomplete"))?
+            .context("reading the tar headers")?;
+
+        let data_start = start
+            .checked_add(held.len() as u64)
             .ok_or_else(|| anyhow!("reading the tar headers: an entry size is invalid"))?;
-        let Some((item, target)) = describe(&mut e)? else {
-            continue;
-        };
-        units.push(Unit {
-            start,
-            key: entries.len(),
-            items: vec![item],
-            encrypted: false,
-        });
-        entries.push(Entry {
-            data_start: e.raw_file_position(),
-            size: e.size(),
-            target,
-        });
+        let size = e.size();
+        end = size
+            .checked_next_multiple_of(512)
+            .and_then(|n| n.checked_add(data_start))
+            .ok_or_else(|| anyhow!("reading the tar headers: an entry size is invalid"))?;
+
+        if let Some((item, target)) = describe(&mut e)? {
+            units.push(Unit {
+                start,
+                key: entries.len(),
+                items: vec![item],
+                encrypted: false,
+            });
+            entries.push(Entry {
+                data_start,
+                size,
+                target,
+            });
+        }
+        reader
+            .seek(SeekFrom::Start(end))
+            .context("reading the tar headers")?;
     }
     size_links(units.iter_mut().flat_map(|u: &mut Unit| &mut u.items));
 
@@ -75,6 +128,23 @@ pub fn open(storage: &Arc<Storage>, tail: Option<Arc<Tail>>) -> Result<Opened> {
         units,
         tail_start: resuming.unwrap_or(end),
     })
+}
+
+fn read_block(reader: &mut Reader, buf: &mut [u8; 512]) -> Result<bool> {
+    let mut read = 0;
+    while read < buf.len() {
+        let n = reader
+            .read(&mut buf[read..])
+            .context("reading the tar headers")?;
+        if n == 0 {
+            if read == 0 {
+                return Ok(false);
+            }
+            bail!("reading the tar headers: unexpected end of archive");
+        }
+        read += n;
+    }
+    Ok(true)
 }
 
 /// What a tar entry extracts to, and a symlink's target, which tar keeps in
@@ -237,4 +307,112 @@ pub fn closing(hard_links: &[(&Path, &Path)]) -> Result<Vec<u8>> {
             .with_context(|| format!("writing the tar entry for '{}'", path.display()))?;
     }
     Ok(b.into_inner()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+
+    fn raw_header(name: &str, entry_type: EntryType, size: u64) -> [u8; 512] {
+        let mut h = ::tar::Header::new_gnu();
+        h.set_path(name).unwrap();
+        h.set_entry_type(entry_type);
+        h.set_size(size);
+        h.set_mode(0o644);
+        h.set_cksum();
+        *h.as_bytes()
+    }
+
+    #[test]
+    fn refuses_oversized_extended_tar_headers_before_reading() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-tar-cap-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("oversized.tar");
+
+        // Header declares a 2 MiB GNU long-name record in a tiny 1 KiB file;
+        // open must refuse it at the size check without trying to allocate 2 MiB.
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&raw_header(
+            "././@LongLink",
+            EntryType::GNULongName,
+            2 * 1024 * 1024,
+        ));
+        bytes.extend_from_slice(&[0u8; 512]);
+        fs::write(&path, &bytes).unwrap();
+
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let err = open(&storage, None).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("exceed 1 MiB"),
+            "unexpected error: {err:#}"
+        );
+
+        drop(storage);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_long_names_and_skips_pax_global_headers() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-tar-valid-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("valid.tar");
+
+        let long_name = format!("dir/{}.txt", "a".repeat(200));
+        let mut tar_bytes = Vec::new();
+        // Prepend a PAX global header (skipped without buffering its payload).
+        tar_bytes.extend_from_slice(&raw_header(
+            "pax_global_header",
+            EntryType::XGlobalHeader,
+            16,
+        ));
+        tar_bytes.extend_from_slice(&[b'x'; 512]);
+        {
+            let mut b = ::tar::Builder::new(&mut tar_bytes);
+            let mut h = ::tar::Header::new_gnu();
+            h.set_size(5);
+            h.set_mode(0o644);
+            b.append_data(&mut h, &long_name, &b"hello"[..]).unwrap();
+            b.finish().unwrap();
+        }
+        fs::write(&path, &tar_bytes).unwrap();
+
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let opened = open(&storage, None).unwrap();
+        assert_eq!(opened.units.len(), 1);
+        assert_eq!(opened.units[0].items[0].path, PathBuf::from(&long_name));
+        assert_eq!(opened.units[0].items[0].size, 5);
+
+        drop(opened);
+        drop(storage);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_dangling_long_name_record() {
+        let dir =
+            std::env::temp_dir().join(format!("hatchzip-tar-dangling-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dangling.tar");
+
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(&raw_header("././@LongLink", EntryType::GNULongName, 16));
+        bytes.extend_from_slice(&[b'a'; 512]);
+        bytes.extend_from_slice(&[0u8; 512]);
+        fs::write(&path, &bytes).unwrap();
+
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let err = open(&storage, None).err().unwrap();
+        assert!(
+            format!("{err:#}").contains("no entry after it"),
+            "unexpected error: {err:#}"
+        );
+
+        drop(storage);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 }

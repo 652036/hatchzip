@@ -2238,7 +2238,11 @@ fn make_link(link: &Link, out: &Path) -> Result<()> {
         let target = out.join(&link.target);
         let _ = fs::remove_file(&path);
         // FAT32 and exFAT have no hard links; a copy is the next best thing.
-        fs::hard_link(&target, &path).or_else(|_| fs::copy(&target, &path).map(|_| ()))?;
+        fs::hard_link(&target, &path).or_else(|_| {
+            let mut src = File::open(&target)?;
+            let mut dst = platform::create_new_no_follow(&path)?;
+            io::copy(&mut src, &mut dst).map(|_| ())
+        })?;
     } else {
         platform::create_symlink(&path, &link.target)?;
     }

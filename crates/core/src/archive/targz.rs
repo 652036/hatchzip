@@ -478,7 +478,13 @@ pub(super) fn group(held: &[u8]) -> Result<Group> {
                 let size = ::tar::Header::from_byte_slice(block)
                     .entry_size()
                     .context("reading the tar headers")?;
-                let next = (at as u64 + 512).saturating_add(size.saturating_add(511) & !511);
+                let padded = size
+                    .checked_next_multiple_of(512)
+                    .ok_or_else(|| anyhow!("reading the tar headers: an entry size is invalid"))?;
+                let next = (at as u64)
+                    .checked_add(512)
+                    .and_then(|n| n.checked_add(padded))
+                    .ok_or_else(|| anyhow!("reading the tar headers: an entry size is invalid"))?;
                 if next > MAX_HEADER {
                     bail!("reading the tar headers: an entry's header records exceed 1 MiB");
                 }
@@ -581,6 +587,11 @@ pub(super) fn resumed_state(s: &StreamPoint, written: u64) -> Result<(State, Opt
                     "the journal's resume point is inconsistent; the archive will not be modified"
                 );
             }
+            let span = size.checked_next_multiple_of(512).ok_or_else(|| {
+                anyhow!(
+                    "the journal's resume point is inconsistent; the archive will not be modified"
+                )
+            })?;
             let item = Item {
                 path: path.clone(),
                 size: *size,
@@ -592,7 +603,7 @@ pub(super) fn resumed_state(s: &StreamPoint, written: u64) -> Result<(State, Opt
                 item: item.clone(),
                 data_start: *data_start,
                 left: size - written,
-                pad: size.next_multiple_of(512) - size,
+                pad: span - size,
             };
             (state, Some((item, written)))
         }
@@ -688,7 +699,11 @@ pub fn open(storage: &Arc<Storage>, from: Option<&Resume>) -> Result<Opened> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    storage.expect_reads(storage.original_len() - from.map_or(0, |r| r.bit / 8));
+    storage.expect_reads(
+        storage
+            .original_len()
+            .saturating_sub(from.map_or(0, |r| r.bit / 8)),
+    );
     let (items, profile) = super::scan(&solid, from)
         .map_err(|e| anyhow::Error::new(super::Damaged(e)))
         .with_context(|| format!("checking {name} (nothing was changed)"))?;
@@ -854,5 +869,49 @@ mod tests {
             json.get("combined_crc").is_none(),
             "combined_crc is new and stays out"
         );
+    }
+
+    #[test]
+    fn resumed_state_rejects_overflowing_file_padding() {
+        let point = StreamPoint {
+            kind: CodecKind::Gzip,
+            member_start: false,
+            member_crc: 0,
+            member_len: 0,
+            window: Vec::new(),
+            block: 0,
+            level: None,
+            combined_crc: None,
+            tar_pos: 512,
+            at: TarAt::File {
+                path: PathBuf::from("big.bin"),
+                size: u64::MAX,
+                mode: Some(0o644),
+                mtime: None,
+                data_start: 512,
+            },
+        };
+        assert!(resumed_state(&point, 0).is_err());
+
+        let valid = StreamPoint {
+            at: TarAt::File {
+                path: PathBuf::from("ok.bin"),
+                size: 513,
+                mode: Some(0o644),
+                mtime: None,
+                data_start: 512,
+            },
+            ..point
+        };
+        let (state, resumed) = resumed_state(&valid, 0).unwrap();
+        assert!(resumed.is_some());
+        assert!(matches!(
+            state,
+            State::File {
+                left: 513,
+                pad: 511,
+                ..
+            }
+        ));
     }
 }

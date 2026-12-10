@@ -528,12 +528,11 @@ impl Journal {
             journal.folders.is_some(),
             journal.only.is_some(),
         );
-        journal.check_bound(paths)?;
+        let len = journal.check_bound(paths)?;
         let tail =
             fs::read(&paths.tail).with_context(|| format!("reading {}", paths.tail.display()))?;
-        let len: u64 = journal.parts.iter().map(|(_, l)| l).sum();
         if crc32fast::hash(&tail) != journal.tail_crc
-            || journal.tail_start + tail.len() as u64 != len
+            || journal.tail_start.checked_add(tail.len() as u64) != Some(len)
         {
             bail!("{} does not match its journal", paths.tail.display());
         }
@@ -567,7 +566,7 @@ impl Journal {
     /// only be what an extraction of this archive touches: the archive's own
     /// volumes, and links inside the output folder. The output folder itself
     /// is checked by [`crate::session::check_output`].
-    fn check_bound(&self, paths: &Paths) -> Result<()> {
+    fn check_bound(&self, paths: &Paths) -> Result<u64> {
         let foreign = || {
             anyhow!(
                 "{} does not belong to {}, so it was not used and nothing was modified. If the \
@@ -596,7 +595,11 @@ impl Journal {
             }
         }
         // Restore only ever saves bytes it overwrites inside the archive.
-        let len: u64 = self.parts.iter().map(|(_, l)| l).sum();
+        let len = self
+            .parts
+            .iter()
+            .try_fold(0u64, |sum, (_, l)| sum.checked_add(*l))
+            .ok_or_else(|| anyhow!("{} is damaged", paths.journal.display()))?;
         let within = |(at, bytes): &(u64, Vec<u8>)| {
             at.checked_add(bytes.len() as u64)
                 .is_some_and(|end| end <= len)
@@ -624,7 +627,7 @@ impl Journal {
                 );
             }
         }
-        Ok(())
+        Ok(len)
     }
 }
 
@@ -900,6 +903,48 @@ mod tests {
         assert!(format!("{err:#}").contains("newer HatchZip"), "{err:#}");
         let err = Journal::load(&write(&dir, 1)).err().unwrap();
         assert!(format!("{err:#}").contains("older HatchZip"), "{err:#}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refuses_overflowing_part_lengths_and_tail_offsets() {
+        let dir =
+            std::env::temp_dir().join(format!("hatchzip-journal-overflow-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let paths = Paths::for_archive(&dir.join("game.zip.001"));
+        let tail = b"saved tail";
+        fs::write(&paths.tail, tail).unwrap();
+        let part1 = serde_json::to_string(&dir.join("game.zip.001")).unwrap();
+        let part2 = serde_json::to_string(&dir.join("game.zip.002")).unwrap();
+
+        // Part lengths that wrap u64::MAX must be refused as damaged.
+        let overflow_parts = format!(
+            r#"{{"version":3,"format":"zip","parts":[[{part1},{}],[{part2},1]],"tail_start":0,
+                "tail_crc":{},"output":"out","total_size":0,"committed_len":0,"links":[]}}"#,
+            u64::MAX,
+            crc32fast::hash(tail)
+        );
+        fs::write(&paths.journal, overflow_parts).unwrap();
+        let err = Journal::load(&paths).err().unwrap();
+        assert!(format!("{err:#}").contains("damaged"), "{err:#}");
+
+        // tail_start + tail.len() wrapping u64::MAX must be refused as mismatched.
+        let single = Paths::for_archive(&dir.join("single.zip"));
+        fs::write(&single.tail, tail).unwrap();
+        let part = serde_json::to_string(&dir.join("single.zip")).unwrap();
+        let overflow_tail = format!(
+            r#"{{"version":3,"format":"zip","parts":[[{part},{}]],"tail_start":{},
+                "tail_crc":{},"output":"out","total_size":0,"committed_len":0,"links":[]}}"#,
+            tail.len() - 1,
+            u64::MAX,
+            crc32fast::hash(tail)
+        );
+        fs::write(&single.journal, overflow_tail).unwrap();
+        let err = Journal::load(&single).err().unwrap();
+        assert!(format!("{err:#}").contains("does not match"), "{err:#}");
 
         fs::remove_dir_all(&dir).unwrap();
     }
