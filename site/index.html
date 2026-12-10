@@ -40,9 +40,10 @@
 ]}
 </script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="page">
 <aside class="side">
 <a class="brand" href="./"><img src="favicon.svg" alt="" width="48" height="48"><span>HatchZip</span></a>
@@ -83,13 +84,20 @@
 <a class="gh" href="https://buymeacoffee.com/xevrion"><span>Buy me a coffee</span></a>
 <a class="gh" href="zh.html" lang="zh-Hans" hreflang="zh-Hans"><span>中文</span></a>
 <input type="checkbox" id="theme" class="theme-switch">
-<label for="theme" class="theme-toggle gh" title="Switch theme"><span class="sr">Switch theme</span></label>
+<label for="theme" class="theme-toggle gh" title="Use the opposite color scheme"><span class="theme-toggle-icon" aria-hidden="true"></span><span class="sr">Use the opposite color scheme</span></label>
 </div>
 </header>
-<main>
+<main id="main-content" tabindex="-1">
 <p>HatchZip is a free, open-source archive extractor for Windows, macOS and Linux that extracts ZIP, 7z, RAR and tar archives in place. It removes each part of the archive once the files in it are safely on disk, so it needs free space for the extracted files only, not for the files and the archive together. It comes as a desktop app and a command line tool.</p>
 <p>A 180 GB archive that unpacks to 200 GB needs 380 GB of disk with WinRAR, 7-Zip or <code>unzip</code>, because the archive and the extracted files have to exist at the same time. HatchZip needs a little over 200 GB: it extracts from the end of the archive and cuts each finished part off the archive file, so the space comes back as it goes.</p>
-<img class="shot" src="img/how.webp" width="960" height="540" alt="An animation: HatchZip extracts the last part of the archive into the folder, then cuts that part off the archive, so the disk never holds the archive and all the files at once.">
+<figure class="hero-demo">
+<input type="checkbox" id="hero-motion" class="motion-switch">
+<img class="shot shot-anim" src="img/how.webp" width="960" height="540" alt="An animation: HatchZip extracts the last part of the archive into the folder, then cuts that part off the archive, so the disk never holds the archive and all the files at once.">
+<img class="shot shot-static" src="img/how-static.webp" width="960" height="540" alt="An illustration: HatchZip extracts the last part of the archive into the folder, then cuts that part off the archive, so the disk never holds the archive and all the files at once.">
+<figcaption class="hero-demo-bar">
+<label for="hero-motion" class="motion-toggle"><span class="motion-toggle-indicator" aria-hidden="true"></span>Play animation</label>
+</figcaption>
+</figure>
 
 <section aria-labelledby="download">
 <h2 id="download">Download</h2>
