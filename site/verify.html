@@ -23,9 +23,10 @@
 {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"HatchZip","item":"https://hatchzip.dev/"},{"@type":"ListItem","position":2,"name":"Verify your download","item":"https://hatchzip.dev/verify.html"}]}
 </script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=8">
+<link rel="stylesheet" href="style.css?v=9">
 </head>
 <body>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 <div class="page">
 <aside class="side">
 <a class="brand" href="./"><img src="favicon.svg" alt="" width="48" height="48"><span>HatchZip</span></a>
@@ -56,7 +57,7 @@
 <p class="lead">How to check that a HatchZip download is the one built from its public source, and what it does on your computer.</p>
 </div>
 </header>
-<main>
+<main id="main-content" tabindex="-1">
 <p>HatchZip is a free, open-source archive extractor that works only with files on your computer and does not use the network. From 0.1.12 its macOS downloads are signed with a Developer ID and notarized by Apple. The Windows files are not code-signed yet, so Windows SmartScreen and a few antivirus engines can warn about them. Every release file has a SHA-256 checksum, and from 0.1.3 on signed build provenance, which show that it is the file built from the public source.</p>
 <p>HatchZip is only distributed from <a href="https://github.com/xevrion/hatchzip/releases">github.com/xevrion/hatchzip</a>, from this site, and through the package managers listed in the <a href="https://github.com/xevrion/hatchzip#package-managers">README</a>. Other sites using the name, such as hatchzip.com, are not affiliated with this project.</p>
 

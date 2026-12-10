@@ -6,6 +6,7 @@
   --muted: #555555;
   --link: #0645ad;
   --line: #c8c8c8;
+  --control-line: #767676;
   --head: #f2f2f2;
   --code: #f4f4f4;
 }
@@ -18,6 +19,7 @@
     --muted: #a8a8a8;
     --link: #8ab4f8;
     --line: #444444;
+    --control-line: #898989;
     --head: #1e1e1e;
     --code: #1e1e1e;
   }
@@ -32,6 +34,7 @@
     --muted: #a8a8a8;
     --link: #8ab4f8;
     --line: #444444;
+    --control-line: #898989;
     --head: #1e1e1e;
     --code: #1e1e1e;
   }
@@ -46,6 +49,7 @@
     --muted: #555555;
     --link: #0645ad;
     --line: #c8c8c8;
+    --control-line: #767676;
     --head: #f2f2f2;
     --code: #f4f4f4;
   }
@@ -125,6 +129,7 @@ body {
 
 .theme-switch,
 .motion-switch,
+.skip-link:not(:focus),
 .sr {
   position: absolute;
   width: 1px;
@@ -137,6 +142,17 @@ body {
   border: 0;
 }
 
+.skip-link {
+  position: absolute;
+  z-index: 1;
+  top: 8px;
+  left: 8px;
+  max-width: calc(100% - 16px);
+  padding: 8px 12px;
+  background: var(--bg);
+  border-radius: 4px;
+}
+
 .theme-toggle {
   display: inline-flex;
   width: 42px;
@@ -145,7 +161,7 @@ body {
   justify-content: center;
   margin: 0;
   padding: 8px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-line);
   border-radius: 4px;
   background: var(--side);
   color: var(--fg);
@@ -155,13 +171,13 @@ body {
   cursor: pointer;
 }
 
-.theme-toggle::before { content: "☾"; }
-#theme:checked + label::before { content: "☀︎"; }
+.theme-toggle-icon::before { content: "☾"; }
+#theme:checked + label .theme-toggle-icon::before { content: "☀︎"; }
 .theme-toggle:hover { background: var(--head); }
 
 @media (prefers-color-scheme: dark) {
-  .theme-toggle::before { content: "☀︎"; }
-  #theme:checked + label::before { content: "☾"; }
+  .theme-toggle-icon::before { content: "☀︎"; }
+  #theme:checked + label .theme-toggle-icon::before { content: "☾"; }
 }
 
 #theme:focus-visible + label {
@@ -202,7 +218,7 @@ a.gh {
   align-items: center;
   gap: 8px;
   padding: 8px 14px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-line);
   border-radius: 4px;
   background: var(--side);
   color: var(--fg);
@@ -223,7 +239,7 @@ img.shot {
   border-radius: 4px;
 }
 
-/* Zero-JS pause toggle and reduced-motion fallback for the hero diagram. */
+/* Keep the static diagram visible until the visitor opts in to playback. */
 .hero-demo {
   position: relative;
   max-width: 960px;
@@ -239,7 +255,7 @@ img.shot {
   justify-content: flex-end;
   padding: 8px 12px;
   background: var(--side);
-  border-bottom: 1px solid var(--line);
+  border-top: 1px solid var(--line);
 }
 
 .motion-toggle {
@@ -247,28 +263,37 @@ img.shot {
   align-items: center;
   gap: 6px;
   padding: 4px 10px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-line);
   border-radius: 4px;
   background: var(--bg);
   color: var(--fg);
   font-size: 0.8125rem;
   font-weight: 600;
   line-height: 1.4;
-  white-space: nowrap;
   cursor: pointer;
   user-select: none;
 }
 
 .motion-toggle:hover { background: var(--head); }
 
-.motion-toggle .motion-pause,
-.motion-toggle .motion-play {
+.motion-toggle-indicator {
+  display: inline-flex;
   align-items: center;
-  gap: 6px;
+  justify-content: center;
+  flex: 0 0 1em;
+  height: 1em;
+  border: 1px solid var(--control-line);
+  border-radius: 2px;
 }
 
-.motion-toggle .motion-pause { display: inline-flex; }
-.motion-toggle .motion-play { display: none; }
+#hero-motion:checked ~ .hero-demo-bar .motion-toggle-indicator::before {
+  content: "";
+  width: 0.5em;
+  height: 0.3em;
+  border-left: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: translateY(-1px) rotate(-45deg);
+}
 
 #hero-motion:focus-visible ~ .hero-demo-bar .motion-toggle {
   outline: 2px solid var(--link);
@@ -283,24 +308,10 @@ img.shot {
   border-radius: 0;
 }
 
-.hero-demo .shot-static { display: none; }
+.hero-demo .shot-anim { display: none; }
 
-#hero-motion:checked ~ .shot-anim { display: none; }
-#hero-motion:checked ~ .shot-static { display: block; }
-#hero-motion:checked ~ .hero-demo-bar .motion-pause { display: none; }
-#hero-motion:checked ~ .hero-demo-bar .motion-play { display: inline-flex; }
-
-@media (prefers-reduced-motion: reduce) {
-  .hero-demo .shot-anim { display: none; }
-  .hero-demo .shot-static { display: block; }
-  .motion-toggle .motion-pause { display: none; }
-  .motion-toggle .motion-play { display: inline-flex; }
-
-  #hero-motion:checked ~ .shot-anim { display: block; }
-  #hero-motion:checked ~ .shot-static { display: none; }
-  #hero-motion:checked ~ .hero-demo-bar .motion-pause { display: inline-flex; }
-  #hero-motion:checked ~ .hero-demo-bar .motion-play { display: none; }
-}
+#hero-motion:checked ~ .shot-anim { display: block; }
+#hero-motion:checked ~ .shot-static { display: none; }
 
 /* The download most visitors need, one per system. */
 .gets { display: flex; flex-wrap: wrap; gap: 8px; }
@@ -353,7 +364,7 @@ code {
   background: var(--code);
   padding: 1px 4px;
   border-radius: 3px;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
 }
 
 pre {
@@ -439,43 +450,16 @@ footer p { margin: 4px 0; }
   h1 { font-size: 1.75rem; }
 }
 
-/* Small phones: each table row becomes a small card, so nothing has to
-   scroll sideways. */
+/* Keep native row and column headers while fitting tables to small screens. */
 @media (max-width: 560px) {
   .gets a.get { flex: 1 1 0; min-width: 0; padding: 10px 8px; }
 
-  table.stack thead { display: none; }
-
-  table.stack,
-  table.stack tbody,
-  table.stack tr,
   table.stack th,
   table.stack td {
-    display: block;
-    width: 100%;
+    padding: 4px;
+    overflow-wrap: anywhere;
   }
 
-  table.stack tr {
-    border: 1px solid var(--line);
-    border-radius: 3px;
-    padding: 6px 10px;
-    margin: 0 0 8px;
-  }
-
-  table.stack th,
-  table.stack td {
-    border: none;
-    padding: 1px 0;
-  }
-
-  table.stack caption { display: block; width: 100%; }
-
-  table.stack tbody th { font-weight: 600; }
-
-  table.stack td[data-label]::before {
-    content: attr(data-label) ": ";
-    color: var(--muted);
-  }
-
-  td a { white-space: normal; overflow-wrap: anywhere; }
+  table.stack { table-layout: fixed; }
+  td a, table.stack .nw { white-space: normal; }
 }
