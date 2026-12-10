@@ -2238,15 +2238,23 @@ fn make_link(link: &Link, out: &Path) -> Result<()> {
         let target = out.join(&link.target);
         let _ = fs::remove_file(&path);
         // FAT32 and exFAT have no hard links; a copy is the next best thing.
-        fs::hard_link(&target, &path).or_else(|_| {
-            let mut src = File::open(&target)?;
-            let mut dst = platform::create_new_no_follow(&path)?;
-            io::copy(&mut src, &mut dst).map(|_| ())
-        })?;
+        fs::hard_link(&target, &path).or_else(|_| copy_link_target(&target, &path))?;
     } else {
         platform::create_symlink(&path, &link.target)?;
     }
     Ok(())
+}
+
+fn copy_link_target(target: &Path, path: &Path) -> io::Result<()> {
+    let mut src = File::open(target)?;
+    let metadata = src.metadata()?;
+    let mut dst = platform::create_new_no_follow(path)?;
+    io::copy(&mut src, &mut dst)?;
+    // Set times and permissions through the handle so a replacement path is never opened.
+    if let Ok(modified) = metadata.modified() {
+        dst.set_modified(modified)?;
+    }
+    dst.set_permissions(metadata.permissions())
 }
 
 /// The first folder on the way to `rel` inside `out` that is really a link.
@@ -2518,6 +2526,36 @@ pub fn human(bytes: u64) -> String {
 mod tests {
     use super::*;
     use crate::archive::{Opened, Worker};
+
+    #[test]
+    fn hard_link_copy_keeps_contents_times_and_permissions() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let target = dir.path().join("target");
+        let copy = dir.path().join("copy");
+        fs::write(&target, b"archive contents")?;
+        File::options()
+            .write(true)
+            .open(&target)?
+            .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(946_684_800))?;
+        let writable = fs::metadata(&target)?.permissions();
+        let mut readonly = writable.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&target, readonly)?;
+
+        copy_link_target(&target, &copy)?;
+        let target_meta = fs::metadata(&target)?;
+        let copy_meta = fs::metadata(&copy)?;
+        let copied_bytes = fs::read(&copy)?;
+        let refuses_replacement = copy_link_target(&target, &copy).is_err();
+        fs::set_permissions(&target, writable.clone())?;
+        fs::set_permissions(&copy, writable)?;
+
+        assert_eq!(copied_bytes, b"archive contents");
+        assert_eq!(copy_meta.modified()?, target_meta.modified()?);
+        assert!(copy_meta.permissions().readonly());
+        assert!(refuses_replacement);
+        Ok(())
+    }
 
     /// Stands in for a format: these tests only plan, they never decode.
     struct NoFormat;
