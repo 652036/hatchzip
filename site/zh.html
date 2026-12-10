@@ -41,7 +41,7 @@
 ]}
 </script>
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
-<link rel="stylesheet" href="style.css?v=7">
+<link rel="stylesheet" href="style.css?v=8">
 </head>
 <body>
 <div class="page">
@@ -90,7 +90,14 @@
 <main>
 <p>HatchZip 是一款免费、开源的压缩包解压工具，支持 Windows、macOS 和 Linux，可以就地解压 ZIP、7z、RAR 和 tar 压缩包。压缩包中每一部分的文件安全写入磁盘后，它就会删除这一部分，因此只需要为解压后的文件预留空间，无需同时为压缩包和解压后的文件留出双倍空间。它提供桌面应用和命令行工具两种形式。</p>
 <p>一个 180 GB、解压后为 200 GB 的压缩包，用 WinRAR、7-Zip 或 <code>unzip</code> 解压需要 380 GB 磁盘空间，因为压缩包和解压出的文件必须同时存在。HatchZip 只需略多于 200 GB：它从压缩包末尾开始解压，每解压完一部分，就把这一部分从压缩包文件中截掉，边解压边删除，空间也随之释放。</p>
-<img class="shot" src="img/how.webp" width="960" height="540" alt="动画演示：HatchZip 把压缩包的最后一部分解压到文件夹中，再把这一部分从压缩包中截掉，因此磁盘上从不会同时存放压缩包和全部文件。">
+<figure class="hero-demo">
+<input type="checkbox" id="hero-motion" class="motion-switch">
+<figcaption class="hero-demo-bar">
+<label for="hero-motion" class="motion-toggle gh"><span class="motion-pause"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><rect x="3" y="2.5" width="3.5" height="11" rx="0.75" fill="currentColor"/><rect x="9.5" y="2.5" width="3.5" height="11" rx="0.75" fill="currentColor"/></svg>暂停动画</span><span class="motion-play"><svg viewBox="0 0 16 16" width="14" height="14" aria-hidden="true"><path fill="currentColor" d="M4 2.75a.75.75 0 0 1 1.14-.64l8.5 5.25a.75.75 0 0 1 0 1.28l-8.5 5.25A.75.75 0 0 1 4 13.25V2.75Z"/></svg>播放动画</span></label>
+</figcaption>
+<img class="shot shot-anim" src="img/how.webp" width="960" height="540" alt="动画演示：HatchZip 把压缩包的最后一部分解压到文件夹中，再把这一部分从压缩包中截掉，因此磁盘上从不会同时存放压缩包和全部文件。">
+<img class="shot shot-static" src="img/how-static.webp" width="960" height="540" alt="动画演示：HatchZip 把压缩包的最后一部分解压到文件夹中，再把这一部分从压缩包中截掉，因此磁盘上从不会同时存放压缩包和全部文件。">
+</figure>
 
 <section aria-labelledby="download">
 <h2 id="download">下载</h2>

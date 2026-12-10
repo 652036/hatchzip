@@ -123,18 +123,8 @@ body {
 .side nav a:hover { background: var(--head); text-decoration: underline; }
 .side nav a[aria-current="page"] { color: var(--fg); font-weight: 600; }
 
-.theme-switch {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip: rect(0, 0, 0, 0);
-  white-space: nowrap;
-  border: 0;
-}
-
+.theme-switch,
+.motion-switch,
 .sr {
   position: absolute;
   width: 1px;
@@ -231,6 +221,85 @@ img.shot {
   margin: 16px 0 24px;
   border: 1px solid var(--line);
   border-radius: 4px;
+}
+
+/* Zero-JS pause toggle and reduced-motion fallback for the hero diagram. */
+.hero-demo {
+  position: relative;
+  max-width: 960px;
+  margin: 16px 0 24px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  overflow: hidden;
+}
+
+.hero-demo-bar {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  padding: 8px 12px;
+  background: var(--side);
+  border-bottom: 1px solid var(--line);
+}
+
+.motion-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  line-height: 1.4;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.motion-toggle:hover { background: var(--head); }
+
+.motion-toggle .motion-pause,
+.motion-toggle .motion-play {
+  align-items: center;
+  gap: 6px;
+}
+
+.motion-toggle .motion-pause { display: inline-flex; }
+.motion-toggle .motion-play { display: none; }
+
+#hero-motion:focus-visible ~ .hero-demo-bar .motion-toggle {
+  outline: 2px solid var(--link);
+  outline-offset: 2px;
+  border-radius: 2px;
+}
+
+.hero-demo img.shot {
+  width: 100%;
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+}
+
+.hero-demo .shot-static { display: none; }
+
+#hero-motion:checked ~ .shot-anim { display: none; }
+#hero-motion:checked ~ .shot-static { display: block; }
+#hero-motion:checked ~ .hero-demo-bar .motion-pause { display: none; }
+#hero-motion:checked ~ .hero-demo-bar .motion-play { display: inline-flex; }
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-demo .shot-anim { display: none; }
+  .hero-demo .shot-static { display: block; }
+  .motion-toggle .motion-pause { display: none; }
+  .motion-toggle .motion-play { display: inline-flex; }
+
+  #hero-motion:checked ~ .shot-anim { display: block; }
+  #hero-motion:checked ~ .shot-static { display: none; }
+  #hero-motion:checked ~ .hero-demo-bar .motion-pause { display: inline-flex; }
+  #hero-motion:checked ~ .hero-demo-bar .motion-play { display: none; }
 }
 
 /* The download most visitors need, one per system. */
