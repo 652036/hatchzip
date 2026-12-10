@@ -17,7 +17,7 @@ homepage = "https://hatchzip.dev"
 hatchzip-core = { path = "crates/core", version = "0.1.12" }
 anyhow = "1.0.104"
 serde = { version = "1.0.229", features = ["derive"] }
-serde_json = "1.0.154"
+serde_json = "1.0.157"
 # `compress` is for the writer that `restore` builds a new header with. The
 # decoders are chosen by `hatchzip-core`'s features, so the methods it
 # accepts and the ones compiled in come from one place.
