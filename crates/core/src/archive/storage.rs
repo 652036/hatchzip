@@ -405,6 +405,10 @@ impl Storage {
             len,
             pos: 0,
             reads: self.reads.clone(),
+            buf: Vec::new(),
+            buf_start: 0,
+            buf_len: 0,
+            pending_reads: 0,
         }
     }
 
@@ -583,27 +587,103 @@ fn numbered(base: &Path, width: usize, n: u64) -> PathBuf {
     PathBuf::from(s)
 }
 
+const READ_BUF_SIZE: usize = 64 * 1024;
+
+struct OpenPart {
+    index: usize,
+    file: File,
+    file_pos: u64,
+}
+
 /// Reads the joined archive. Parts or regions that were already truncated
 /// away read as zeros: format parsers scan backwards over them looking for
 /// end records, and zeros never match a signature.
 pub struct Reader {
     parts: Arc<[Part]>,
-    open: Option<(usize, File)>,
+    open: Option<OpenPart>,
     tail: Option<Arc<Tail>>,
     len: u64,
     pos: u64,
     reads: Arc<Reads>,
+    /// Lazily allocated so tail-only and large-read callers pay nothing.
+    buf: Vec<u8>,
+    buf_start: u64,
+    buf_len: usize,
+    pending_reads: u64,
 }
 
 impl Read for Reader {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         let n = self.read_at_pos(buf)?;
-        self.reads.done.fetch_add(n as u64, Ordering::Relaxed);
+        self.record_read(n);
         Ok(n)
     }
 }
 
+impl Drop for Reader {
+    fn drop(&mut self) {
+        self.flush_reads();
+    }
+}
+
 impl Reader {
+    fn record_read(&mut self, n: usize) {
+        if n == 0 {
+            if self.pos >= self.len {
+                self.flush_reads();
+            }
+            return;
+        }
+        let total = self.reads.total.load(Ordering::Relaxed);
+        if total == 0 {
+            self.pending_reads = 0;
+            return;
+        }
+        self.pending_reads += n as u64;
+        let threshold = (total / 200).clamp(1, READ_BUF_SIZE as u64);
+        if self.pending_reads >= threshold {
+            self.reads
+                .done
+                .fetch_add(self.pending_reads, Ordering::Relaxed);
+            self.pending_reads = 0;
+        }
+    }
+
+    fn flush_reads(&mut self) {
+        if self.pending_reads > 0 {
+            if self.reads.total.load(Ordering::Relaxed) > 0 {
+                self.reads
+                    .done
+                    .fetch_add(self.pending_reads, Ordering::Relaxed);
+            }
+            self.pending_reads = 0;
+        }
+    }
+
+    fn read_open_part(
+        open: &mut Option<OpenPart>,
+        target_offset: u64,
+        dst: &mut [u8],
+    ) -> io::Result<usize> {
+        let Some(open) = open else {
+            return Ok(0);
+        };
+        if open.file_pos != target_offset {
+            open.file.seek(SeekFrom::Start(target_offset))?;
+            open.file_pos = target_offset;
+        }
+        match open.file.read(dst) {
+            Ok(n) => {
+                open.file_pos += n as u64;
+                Ok(n)
+            }
+            Err(e) => {
+                open.file_pos = u64::MAX;
+                Err(e)
+            }
+        }
+    }
+
     fn read_at_pos(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.pos >= self.len || buf.is_empty() {
             return Ok(0);
@@ -620,28 +700,60 @@ impl Reader {
             Some(t) => t.start,
             None => self.len,
         };
+        if self.buf_len > 0
+            && self.pos >= self.buf_start
+            && self.pos < self.buf_start + self.buf_len as u64
+        {
+            let offset = (self.pos - self.buf_start) as usize;
+            let n = (self.buf_len - offset).min(buf.len());
+            buf[..n].copy_from_slice(&self.buf[offset..offset + n]);
+            self.pos += n as u64;
+            return Ok(n);
+        }
         let i = self.parts.partition_point(|p| p.start <= self.pos) - 1;
         let part = &self.parts[i];
-        let room = (part.start + part.len).min(live_end) - self.pos;
-        let room = room.min(buf.len() as u64) as usize;
-        if self.open.as_ref().is_none_or(|(j, _)| *j != i) {
-            self.open = File::open(&part.path).ok().map(|f| (i, f));
+        let part_start = part.start;
+        let part_room = (part.start + part.len).min(live_end) - self.pos;
+        if self.open.as_ref().is_none_or(|o| o.index != i) {
+            self.open = File::open(&part.path).ok().map(|file| OpenPart {
+                index: i,
+                file,
+                file_pos: 0,
+            });
         }
-        let n = match &mut self.open {
-            Some((_, f)) => {
-                f.seek(SeekFrom::Start(self.pos - part.start))?;
-                f.read(&mut buf[..room])?
-            }
-            None => 0,
-        };
-        let n = if n == 0 {
-            buf[..room].fill(0);
-            room
+        let target_offset = self.pos - part_start;
+        // Large reads go straight into the caller's buffer so callers with
+        // their own buffers don't copy twice.
+        if buf.len() >= READ_BUF_SIZE {
+            let room = part_room.min(buf.len() as u64) as usize;
+            let n = Self::read_open_part(&mut self.open, target_offset, &mut buf[..room])?;
+            let n = if n == 0 {
+                buf[..room].fill(0);
+                room
+            } else {
+                n
+            };
+            self.pos += n as u64;
+            return Ok(n);
+        }
+        let fill_room = part_room.min(READ_BUF_SIZE as u64) as usize;
+        if self.buf.is_empty() {
+            self.buf.resize(READ_BUF_SIZE, 0);
+        }
+        self.buf_len = 0;
+        let n = Self::read_open_part(&mut self.open, target_offset, &mut self.buf[..fill_room])?;
+        let filled = if n == 0 {
+            self.buf[..fill_room].fill(0);
+            fill_room
         } else {
             n
         };
-        self.pos += n as u64;
-        Ok(n)
+        self.buf_start = self.pos;
+        self.buf_len = filled;
+        let out = filled.min(buf.len());
+        buf[..out].copy_from_slice(&self.buf[..out]);
+        self.pos += out as u64;
+        Ok(out)
     }
 }
 
@@ -988,6 +1100,168 @@ mod tests {
         reads.reset();
         assert_eq!(reads.fraction(), None);
         drop(storage);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Small sequential reads and nearby seeks stay inside the read-ahead
+    /// window, large reads and tail-only reads skip allocating it, volume and
+    /// tail boundaries never leak stale bytes, truncated/missing regions
+    /// zero-fill, and batched `Reads` accounting flushes accurately.
+    #[test]
+    fn read_ahead_buffer_handles_seeks_boundaries_truncation_and_reads() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-readbuf-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // Two volumes so part-boundary refills and cross-volume seeks are exercised.
+        let part1: Vec<u8> = (0..(READ_BUF_SIZE + 500))
+            .map(|i| (i % 251) as u8)
+            .collect();
+        let part2: Vec<u8> = (0..4000).map(|i| ((i + 7) % 241) as u8).collect();
+        let p1 = dir.join("set.7z.001");
+        let p2 = dir.join("set.7z.002");
+        fs::write(&p1, &part1).unwrap();
+        fs::write(&p2, &part2).unwrap();
+
+        let mut storage = Storage::open(&p1, false).unwrap();
+
+        // When Reads::total is 0, no atomic writes happen.
+        {
+            let mut r = storage.reader(None);
+            let mut big = vec![0u8; READ_BUF_SIZE];
+            r.read_exact(&mut big).unwrap();
+            assert_eq!(big, part1[..READ_BUF_SIZE]);
+            assert!(
+                r.buf.is_empty(),
+                "a large direct read must not allocate the internal buffer"
+            );
+            assert_eq!(storage.reads().done.load(Ordering::Relaxed), 0);
+        }
+
+        // A tail-only reader also avoids allocating the internal buffer.
+        {
+            let tail = Arc::new(Tail {
+                start: (part1.len() + part2.len() - 16) as u64,
+                bytes: vec![0xAA; 32],
+            });
+            let mut r = storage.reader(Some(tail));
+            r.seek(SeekFrom::Start((part1.len() + part2.len() - 16) as u64))
+                .unwrap();
+            let mut out = vec![0u8; 32];
+            r.read_exact(&mut out).unwrap();
+            assert_eq!(out, vec![0xAA; 32]);
+            assert!(
+                r.buf.is_empty(),
+                "tail-only reads must not allocate the internal buffer"
+            );
+        }
+
+        // Small reads allocate the buffer and serve nearby seeks from memory
+        // without advancing the open file handle.
+        {
+            let mut r = storage.reader(None);
+            let mut small = [0u8; 3];
+            r.read_exact(&mut small).unwrap();
+            assert_eq!(small, part1[..3]);
+            assert_eq!(r.buf.len(), READ_BUF_SIZE);
+            assert_eq!(r.buf_start, 0);
+            assert_eq!(r.buf_len, READ_BUF_SIZE);
+            let file_pos_after_fill = r.open.as_ref().unwrap().file_pos;
+            assert_eq!(file_pos_after_fill, READ_BUF_SIZE as u64);
+
+            // Nearby forward and backward seeks stay inside the buffer.
+            r.seek(SeekFrom::Start(1234)).unwrap();
+            let mut mid = [0u8; 17];
+            r.read_exact(&mut mid).unwrap();
+            assert_eq!(mid, part1[1234..1251]);
+            assert_eq!(r.open.as_ref().unwrap().file_pos, file_pos_after_fill);
+
+            r.seek(SeekFrom::Start(10)).unwrap();
+            let mut back = [0u8; 5];
+            r.read_exact(&mut back).unwrap();
+            assert_eq!(back, part1[10..15]);
+            assert_eq!(r.open.as_ref().unwrap().file_pos, file_pos_after_fill);
+
+            // Reading across the volume boundary refills from part 2 with no stale data.
+            let boundary = part1.len() as u64 - 10;
+            r.seek(SeekFrom::Start(boundary)).unwrap();
+            let mut across = vec![0u8; 25];
+            r.read_exact(&mut across).unwrap();
+            assert_eq!(&across[..10], &part1[part1.len() - 10..]);
+            assert_eq!(&across[10..], &part2[..15]);
+            assert_eq!(r.buf_start, part1.len() as u64);
+            assert_eq!(r.buf_len, part2.len());
+        }
+
+        // Tail boundary: buffer stops at tail.start and serves tail bytes thereafter.
+        {
+            let tail_start = part1.len() as u64 + 100;
+            let tail = Arc::new(Tail {
+                start: tail_start,
+                bytes: vec![0x55; 20],
+            });
+            let mut r = storage.reader(Some(tail));
+            r.seek(SeekFrom::Start(tail_start - 10)).unwrap();
+            let mut buf = vec![0u8; 30];
+            r.read_exact(&mut buf).unwrap();
+            assert_eq!(&buf[..10], &part2[90..100]);
+            assert_eq!(&buf[10..], &[0x55; 20]);
+            assert_eq!(r.buf_start + r.buf_len as u64, tail_start);
+        }
+
+        // Batched Reads::fraction accuracy across small reads and Drop flush.
+        {
+            let total = (part1.len() + part2.len()) as u64;
+            let reads = Arc::new(Reads::default());
+            storage.count_reads(reads.clone());
+            assert_eq!(reads.fraction(), Some(0.0));
+            {
+                let mut r = storage.reader(None);
+                // Read a single small chunk smaller than total/200; Drop flushes it.
+                let mut tiny = [0u8; 10];
+                r.read_exact(&mut tiny).unwrap();
+                assert_eq!(reads.done.load(Ordering::Relaxed), 0);
+            }
+            assert_eq!(reads.done.load(Ordering::Relaxed), 10);
+
+            // Read the rest and verify fraction reaches 1.0.
+            let mut r = storage.reader(None);
+            r.seek(SeekFrom::Start(10)).unwrap();
+            let mut rest = Vec::new();
+            r.read_to_end(&mut rest).unwrap();
+            assert_eq!(rest.len() as u64 + 10, total);
+            assert_eq!(reads.fraction(), Some(1.0));
+            reads.reset();
+        }
+
+        // Truncated part and missing volume zero-fill cleanly through the buffer.
+        {
+            let recorded = storage.record();
+            drop(storage);
+            // Truncate part 1 to 100 bytes and remove part 2 completely.
+            File::options()
+                .write(true)
+                .open(&p1)
+                .unwrap()
+                .set_len(100)
+                .unwrap();
+            fs::remove_file(&p2).unwrap();
+
+            let resumed = Storage::from_parts(&recorded, false).unwrap();
+            let mut r = resumed.reader(None);
+            // Read spanning the live prefix and truncated suffix of part 1.
+            r.seek(SeekFrom::Start(90)).unwrap();
+            let mut span = vec![0xFFu8; 30];
+            r.read_exact(&mut span).unwrap();
+            assert_eq!(&span[..10], &part1[90..100]);
+            assert!(span[10..].iter().all(|&b| b == 0));
+
+            // Read inside the deleted part 2 returns zeros.
+            r.seek(SeekFrom::Start(part1.len() as u64 + 50)).unwrap();
+            let mut missing = vec![0xFFu8; 64];
+            r.read_exact(&mut missing).unwrap();
+            assert!(missing.iter().all(|&b| b == 0));
+        }
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }
