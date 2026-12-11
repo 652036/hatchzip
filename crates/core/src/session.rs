@@ -946,20 +946,21 @@ pub fn begin(
     }
     // A choice for a file that has gone since it was made has nothing to
     // keep.
-    let only_found = |paths: &[PathBuf]| -> Vec<PathBuf> {
-        paths
-            .iter()
-            .filter(|p| found.contains(p))
-            .cloned()
-            .collect()
-    };
-    let replace = replace
-        .filter(|_| !found.is_empty())
-        .map(|c| crate::journal::Replace {
+    let replace = replace.filter(|_| !found.is_empty()).map(|c| {
+        let found_set: HashSet<&Path> = found.iter().map(PathBuf::as_path).collect();
+        let only_found = |paths: &[PathBuf]| -> Vec<PathBuf> {
+            paths
+                .iter()
+                .filter(|p| found_set.contains(p.as_path()))
+                .cloned()
+                .collect()
+        };
+        crate::journal::Replace {
             moved: false,
             keep: only_found(&c.keep),
             both: only_found(&c.both),
-        });
+        }
+    });
     let folders = crate::folders::of(&job.units, &output);
     let plan = Plan {
         format: job.format_name,
@@ -1205,5 +1206,55 @@ mod tests {
         assert!(keeps_archive(&journal, false).unwrap());
         assert!(keeps_archive(&journal, true).unwrap());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn begin_filters_replace_choices_against_existing_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = sample_zip(dir.path());
+        let out = dir.path().join("out");
+        fs::create_dir_all(out.join("data")).unwrap();
+        for n in [1, 3, 5, 6] {
+            fs::write(out.join(format!("data/{n}.bin")), b"old").unwrap();
+        }
+        let (primary, paths) = locate(&archive).unwrap();
+        let reads = Arc::default();
+        let State::Fresh(job, out) = open(
+            &primary,
+            &paths,
+            Output::Named(out),
+            None,
+            true,
+            None,
+            &reads,
+        )
+        .unwrap() else {
+            panic!("a new archive opens fresh");
+        };
+        let choices = crate::replace::Choices {
+            keep: vec![
+                PathBuf::from("data/5.bin"),
+                PathBuf::from("data/0.bin"),
+                PathBuf::from("data/1.bin"),
+            ],
+            both: vec![
+                PathBuf::from("data/6.bin"),
+                PathBuf::from("data/2.bin"),
+                PathBuf::from("data/3.bin"),
+            ],
+        };
+        let journal = begin(&job, &paths, out, true, Some(&choices)).unwrap();
+        let replace = journal
+            .replace
+            .expect("existing files produce a replace plan");
+        assert!(!replace.moved);
+        assert_eq!(
+            replace.keep,
+            vec![PathBuf::from("data/5.bin"), PathBuf::from("data/1.bin")]
+        );
+        assert_eq!(
+            replace.both,
+            vec![PathBuf::from("data/6.bin"), PathBuf::from("data/3.bin")]
+        );
     }
 }
