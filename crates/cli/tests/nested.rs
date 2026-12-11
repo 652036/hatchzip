@@ -179,6 +179,49 @@ fn a_skipped_file_is_not_extracted() {
     assert_eq!(fs::read(out.join("first.zip")).unwrap(), user);
 }
 
+/// With `--skip-existing`, without `--nested` new nested archives stay packed,
+/// while with `--nested` only newly written nested archives are extracted.
+#[test]
+fn skip_existing_with_and_without_nested_extracts_only_new_nested_archives() {
+    for nested in [false, true] {
+        let tmp = TempDir::new().unwrap();
+        let out = tmp.path().join("out");
+        fs::create_dir_all(&out).unwrap();
+        let user = zip_bytes(&[("user.txt", b"mine")]);
+        fs::write(out.join("first.zip"), &user).unwrap();
+
+        let first = zip_bytes(&[("first.txt", b"one")]);
+        let second = zip_bytes(&[("second.txt", b"two")]);
+        let outer = zip_bytes(&[("first.zip", &first), ("second.zip", &second)]);
+        let archive = tmp.path().join("outer.zip");
+        fs::write(&archive, outer).unwrap();
+
+        let mut args = vec![
+            "extract",
+            archive.to_str().unwrap(),
+            "-o",
+            out.to_str().unwrap(),
+            "--skip-existing",
+            "--keep-free",
+            "0",
+            "--yes",
+        ];
+        if nested {
+            args.push("--nested");
+        }
+        assert_ok(&hatchzip(&args, &[]));
+        assert_eq!(fs::read(out.join("first.zip")).unwrap(), user);
+        assert!(!out.join("first").exists());
+        if nested {
+            assert_eq!(fs::read(out.join("second/second.txt")).unwrap(), b"two");
+            assert!(!out.join("second.zip").exists());
+        } else {
+            assert_eq!(fs::read(out.join("second.zip")).unwrap(), second);
+            assert!(!out.join("second").exists());
+        }
+    }
+}
+
 /// A `.zip` this run wrote next to the person's own `.z01` names a split set
 /// whose first part is theirs. Extracting it in place would remove their
 /// file, so it is not offered.

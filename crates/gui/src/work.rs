@@ -358,7 +358,7 @@ fn extract(
     // "Extract here" opens for the folder named after the archive, the safe
     // choice, and moves next to the archive once its contents allow.
     let output = if here { Output::Default } else { output };
-    let kept: Vec<PathBuf>;
+    let kept: HashSet<PathBuf>;
     let mut resumed = false;
     let opened = open(
         &primary,
@@ -520,20 +520,23 @@ fn extract(
         Outcome::Finished(warning) => {
             counters.archive.store(0, Ordering::Relaxed);
             let parent_primary = session::locate(archive).ok().map(|(p, _)| p);
-            let written: HashSet<PathBuf> = candidates
-                .iter()
-                .filter(|path| !kept.contains(*path))
-                .filter_map(|path| std::path::absolute(output.join(path)).ok())
-                .collect();
-            let mut seen = HashSet::new();
-            let nested: Vec<PathBuf> = candidates
+            let written_paths: Vec<PathBuf> = candidates
                 .into_iter()
                 .filter(|path| !kept.contains(path))
+                .map(|path| output.join(path))
+                .collect();
+            let written: HashSet<PathBuf> = written_paths
+                .iter()
+                .filter_map(|path| std::path::absolute(path).ok())
+                .collect();
+            let mut seen = HashSet::new();
+            let nested: Vec<PathBuf> = written_paths
+                .iter()
                 .filter_map(|path| {
                     // A split set is one archive, named by its first volume,
                     // and only when the run wrote all of it; the parent
                     // archive is never offered back.
-                    let primary = session::nested_offer(&output.join(path), &written)?;
+                    let primary = session::nested_offer(path, &written)?;
                     if parent_primary.as_ref() == Some(&primary) || !seen.insert(primary.clone()) {
                         return None;
                     }
@@ -1568,6 +1571,71 @@ mod tests {
             assert!(out.join("data/file19.bin").exists());
             assert!(!hatchzip_core::replace::folder(&out).exists());
         }
+    }
+
+    /// Files chosen as Keep or Both are excluded from `written` and `nested`,
+    /// while newly extracted nested archives are reported in deterministic order.
+    #[test]
+    fn kept_and_both_files_are_excluded_from_written_and_nested_in_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        std::fs::create_dir_all(&out).unwrap();
+        let kept_existing = inner_zip();
+        let both_existing = inner_zip();
+        std::fs::write(out.join("kept.zip"), &kept_existing).unwrap();
+        std::fs::write(out.join("both.zip"), &both_existing).unwrap();
+
+        let new_a = inner_zip();
+        let new_b = inner_zip();
+        let archive = zip_with(
+            dir.path(),
+            "outer.zip",
+            &[
+                ("kept.zip", &new_a),
+                ("both.zip", &new_b),
+                ("a_new.zip", &new_a),
+                ("b_new.zip", &new_b),
+                ("note.txt", b"hello"),
+            ],
+        );
+
+        let request = extract(&archive, Some(out.clone()), false);
+        let counters = Arc::new(Counters::default());
+        let extracted = Mutex::new(None);
+        run(
+            &request,
+            &counters,
+            &|u| {
+                if let Update::Extracted {
+                    nested, written, ..
+                } = u
+                {
+                    *extracted.lock().unwrap() = Some((nested, written));
+                }
+            },
+            &mut |_| None,
+            &mut |found, _, _| {
+                assert_eq!(found.len(), 2);
+                Some(hatchzip_core::replace::Choices {
+                    keep: vec![PathBuf::from("kept.zip")],
+                    both: vec![PathBuf::from("both.zip")],
+                })
+            },
+        );
+
+        let (nested, written) = extracted
+            .into_inner()
+            .unwrap()
+            .expect("extraction should complete");
+        let abs = |name: &str| std::path::absolute(out.join(name)).unwrap();
+        // Units are ordered from the end of the archive to the start.
+        assert_eq!(nested, vec![abs("b_new.zip"), abs("a_new.zip")]);
+        assert!(written.contains(&abs("a_new.zip")));
+        assert!(written.contains(&abs("b_new.zip")));
+        assert!(written.contains(&abs("note.txt")));
+        assert!(!written.contains(&abs("kept.zip")));
+        assert!(!written.contains(&abs("both.zip")));
+        assert_eq!(written.len(), 3);
     }
 
     /// Paused after the files were moved aside, then stopped for good: they
