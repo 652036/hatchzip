@@ -95,7 +95,7 @@ jobs:
       # One OS failing says nothing about the others, so let them all finish.
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2025]
+        os: [ubuntu-24.04, macos-26, windows-2025]
         features: [rar]
         include:
           - os: ubuntu-24.04
