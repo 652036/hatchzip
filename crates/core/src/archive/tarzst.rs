@@ -24,6 +24,7 @@ use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::parallel::{self, Prefetch};
 use super::storage::{Reader, Storage};
 use super::targz::{self, CodecKind, Event, Feed, Profile, StreamPoint, TarAt, TarStream};
 use super::{
@@ -338,7 +339,13 @@ impl Solid {
 
     /// Walks the whole of what `from` leaves, or the whole archive.
     pub fn walk(&self, from: Option<&Resume>) -> Result<Walker> {
-        Walker::new(self, from)
+        self.walk_with_threads(from, 1)
+    }
+
+    /// Walks the archive using up to `threads` worker threads to decode
+    /// independent zstd frames ahead of the tar parser.
+    pub fn walk_with_threads(&self, from: Option<&Resume>, threads: usize) -> Result<Walker> {
+        Walker::new_with_threads(self, from, threads, parallel::DEFAULT_MAX_BLOCK_BYTES)
     }
 }
 
@@ -348,7 +355,14 @@ impl Solid {
 pub(crate) fn holds_tar(storage: &Storage) -> Result<bool> {
     let storage = Arc::new(Storage::open(storage.primary(), false)?);
     let solid = Solid::new(storage.clone(), None)?;
-    let mut feed = ZstdFeed::new(storage.clone(), solid.frames.clone(), 0, 0);
+    let mut feed = ZstdFeed::new(
+        storage.clone(),
+        solid.frames.clone(),
+        0,
+        0,
+        1,
+        parallel::DEFAULT_MAX_BLOCK_BYTES,
+    );
     let mut first = [0u8; 512];
     let mut n = 0;
     while n < first.len() {
@@ -412,12 +426,19 @@ struct TarZst {
 }
 
 impl Format for TarZst {
-    fn worker(&self, _threads: u32) -> Result<Box<dyn Worker + '_>> {
-        Ok(Box::new(TarZstWorker { solid: &self.solid }))
+    fn worker(&self, threads: u32) -> Result<Box<dyn Worker + '_>> {
+        Ok(Box::new(TarZstWorker {
+            solid: &self.solid,
+            threads: threads.max(1) as usize,
+        }))
     }
 
     fn solid(&self) -> Option<&dyn SolidStream> {
         Some(&self.solid)
+    }
+
+    fn verified_on_open(&self) -> bool {
+        true
     }
 
     fn refuses_in_place(&self) -> Option<String> {
@@ -451,6 +472,14 @@ impl SolidStream for Solid {
 
     fn walk(&self, from: Option<&Resume>) -> Result<Box<dyn SolidWalker>> {
         Ok(Box::new(self.walk(from)?))
+    }
+
+    fn walk_with_threads(
+        &self,
+        from: Option<&Resume>,
+        threads: usize,
+    ) -> Result<Box<dyn SolidWalker>> {
+        Ok(Box::new(self.walk_with_threads(from, threads)?))
     }
 }
 
@@ -490,6 +519,68 @@ fn window_log(window: u64) -> u32 {
     log
 }
 
+enum DecodedZstd {
+    Buffered(Vec<u8>),
+    StreamSerial,
+}
+
+impl DecodedZstd {
+    fn byte_len(&self) -> usize {
+        match self {
+            DecodedZstd::Buffered(v) => v.len(),
+            DecodedZstd::StreamSerial => 0,
+        }
+    }
+}
+
+fn build_zstd_decoder(
+    storage: &Storage,
+    f: &Frame,
+    frame_num: u64,
+) -> Result<zstd::stream::read::Decoder<'static, BufReader<Bytes>>> {
+    let mut reader = storage.reader(None);
+    reader
+        .seek(SeekFrom::Start(f.start))
+        .with_context(|| format!("reading zstd frame {frame_num}"))?;
+    let bytes = Bytes {
+        reader,
+        left: f.end - f.start,
+    };
+    let mut decoder = zstd::stream::read::Decoder::new(bytes)
+        .with_context(|| format!("starting the decoder for zstd frame {frame_num}"))?;
+    decoder
+        .window_log_max(window_log(f.window))
+        .with_context(|| format!("setting the window limit for zstd frame {frame_num}"))?;
+    Ok(decoder.single_frame())
+}
+
+fn decode_zstd_frame(
+    storage: &Storage,
+    f: &Frame,
+    frame_num: u64,
+    max_block_bytes: usize,
+) -> Result<DecodedZstd> {
+    let mut decoder = build_zstd_decoder(storage, f, frame_num)?;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = decoder
+            .read(&mut chunk)
+            .with_context(|| format!("decoding zstd frame {frame_num}; the archive is damaged"))?;
+        if n == 0 {
+            break;
+        }
+        if out.len().saturating_add(n) > max_block_bytes {
+            return Ok(DecodedZstd::StreamSerial);
+        }
+        out.extend_from_slice(&chunk[..n]);
+    }
+    decoder.finish_frame().with_context(|| {
+        format!("the archive's zstd frame {frame_num} is damaged or fails its checksum")
+    })?;
+    Ok(DecodedZstd::Buffered(out))
+}
+
 /// The zstd side of a walk: it decodes one frame at a time into the tar
 /// parser, and verifies each frame's checksum before the next frame starts.
 struct ZstdFeed {
@@ -503,11 +594,47 @@ struct ZstdFeed {
     decoder: Option<zstd::stream::read::Decoder<'static, BufReader<Bytes>>>,
     /// A byte the end-of-frame probe read, handed out on the next fill.
     pending: Option<u8>,
+    /// Optional bounded parallel prefetch pipeline for multi-frame streams.
+    prefetch: Option<Prefetch<DecodedZstd>>,
+    /// Decoded bytes for the current prefetched frame.
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_active: bool,
     ended: bool,
 }
 
 impl ZstdFeed {
-    fn new(storage: Arc<Storage>, frames: Vec<Frame>, base: u64, frame: usize) -> Self {
+    fn new(
+        storage: Arc<Storage>,
+        frames: Vec<Frame>,
+        base: u64,
+        frame: usize,
+        threads: usize,
+        max_block_bytes: usize,
+    ) -> Self {
+        let remaining = frames.len().saturating_sub(frame);
+        let prefetch = if threads > 1 && remaining > 1 {
+            let p_storage = Arc::clone(&storage);
+            let p_frames = Arc::new(frames.clone());
+            Some(Prefetch::spawn(
+                remaining,
+                threads,
+                parallel::DEFAULT_BYTE_BUDGET,
+                || (),
+                move |rel, _| {
+                    let idx = frame + rel;
+                    decode_zstd_frame(
+                        &p_storage,
+                        &p_frames[idx],
+                        base + idx as u64 + 1,
+                        max_block_bytes,
+                    )
+                },
+                DecodedZstd::byte_len,
+            ))
+        } else {
+            None
+        };
         Self {
             frames,
             storage,
@@ -515,35 +642,20 @@ impl ZstdFeed {
             frame,
             decoder: None,
             pending: None,
+            prefetch,
+            buf: Vec::new(),
+            buf_pos: 0,
+            buf_active: false,
             ended: false,
         }
     }
 
     fn build(&self) -> Result<zstd::stream::read::Decoder<'static, BufReader<Bytes>>> {
-        let f = &self.frames[self.frame];
-        let mut reader = self.storage.reader(None);
-        reader
-            .seek(SeekFrom::Start(f.start))
-            .with_context(|| format!("reading zstd frame {}", self.base + self.frame as u64 + 1))?;
-        let bytes = Bytes {
-            reader,
-            left: f.end - f.start,
-        };
-        let mut decoder = zstd::stream::read::Decoder::new(bytes).with_context(|| {
-            format!(
-                "starting the decoder for zstd frame {}",
-                self.base + self.frame as u64 + 1
-            )
-        })?;
-        decoder
-            .window_log_max(window_log(f.window))
-            .with_context(|| {
-                format!(
-                    "setting the window limit for zstd frame {}",
-                    self.base + self.frame as u64 + 1
-                )
-            })?;
-        Ok(decoder.single_frame())
+        build_zstd_decoder(
+            &self.storage,
+            &self.frames[self.frame],
+            self.base + self.frame as u64 + 1,
+        )
     }
 
     /// The frame just ended: consume and verify what is left of it, then
@@ -562,13 +674,8 @@ impl ZstdFeed {
         self.ended = self.frame == self.frames.len();
         Ok(())
     }
-}
 
-impl Feed for ZstdFeed {
-    fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
-        if buf.is_empty() || self.ended {
-            return Ok(0);
-        }
+    fn fill_serial(&mut self, buf: &mut [u8]) -> Result<usize> {
         let mut start = 0;
         if let Some(byte) = self.pending.take() {
             buf[0] = byte;
@@ -603,6 +710,9 @@ impl Feed for ZstdFeed {
                 if self.ended || start == buf.len() {
                     return Ok(start);
                 }
+                if self.prefetch.is_some() {
+                    return Ok(start);
+                }
                 continue;
             }
             // Read one byte ahead: when the frame ends at these bytes, the
@@ -628,11 +738,70 @@ impl Feed for ZstdFeed {
             return Ok(start + n);
         }
     }
+}
+
+impl Feed for ZstdFeed {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() || self.ended {
+            return Ok(0);
+        }
+        loop {
+            if self.decoder.is_some() || self.pending.is_some() {
+                let n = self.fill_serial(buf)?;
+                if n > 0 || self.ended {
+                    return Ok(n);
+                }
+                continue;
+            }
+            if self.buf_active {
+                let avail = self.buf.len() - self.buf_pos;
+                let n = buf.len().min(avail);
+                buf[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
+                self.buf_pos += n;
+                if self.buf_pos == self.buf.len() {
+                    self.buf.clear();
+                    self.buf_pos = 0;
+                    self.buf_active = false;
+                    self.frame += 1;
+                    self.ended = self.frame == self.frames.len();
+                }
+                return Ok(n);
+            }
+            if let Some(prefetch) = self.prefetch.as_mut() {
+                match prefetch.recv(DecodedZstd::byte_len) {
+                    None => {
+                        self.ended = true;
+                        return Ok(0);
+                    }
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(DecodedZstd::Buffered(data))) => {
+                        if data.is_empty() {
+                            self.frame += 1;
+                            self.ended = self.frame == self.frames.len();
+                            if self.ended {
+                                return Ok(0);
+                            }
+                            continue;
+                        }
+                        self.buf = data;
+                        self.buf_pos = 0;
+                        self.buf_active = true;
+                        continue;
+                    }
+                    Some(Ok(DecodedZstd::StreamSerial)) => {
+                        self.decoder = Some(self.build()?);
+                        continue;
+                    }
+                }
+            }
+            return self.fill_serial(buf);
+        }
+    }
 
     fn restartable(&self) -> bool {
         // A frame boundary is the one place this stream restarts from, and
         // its checksum was just verified.
-        self.decoder.is_none() && !self.ended
+        self.decoder.is_none() && self.pending.is_none() && !self.buf_active && !self.ended
     }
 
     fn point(&self, tar_pos: u64, at: TarAt, written: u64) -> Result<Resume> {
@@ -678,9 +847,21 @@ pub struct Walker {
 }
 
 impl Walker {
-    fn new(solid: &Solid, from: Option<&Resume>) -> Result<Self> {
+    fn new_with_threads(
+        solid: &Solid,
+        from: Option<&Resume>,
+        threads: usize,
+        max_block_bytes: usize,
+    ) -> Result<Self> {
         let feed = match from {
-            None => ZstdFeed::new(solid.storage.clone(), solid.frames.clone(), 0, 0),
+            None => ZstdFeed::new(
+                solid.storage.clone(),
+                solid.frames.clone(),
+                0,
+                0,
+                threads,
+                max_block_bytes,
+            ),
             Some(r) => {
                 let s = r.stream.as_ref().ok_or_else(|| {
                     anyhow!("the journal's resume point does not belong to a compressed tar")
@@ -708,7 +889,14 @@ impl Walker {
                          the archive will not be modified"
                     );
                 }
-                ZstdFeed::new(solid.storage.clone(), solid.frames.clone(), s.block, 0)
+                ZstdFeed::new(
+                    solid.storage.clone(),
+                    solid.frames.clone(),
+                    s.block,
+                    0,
+                    threads,
+                    max_block_bytes,
+                )
             }
         };
         Ok(Self {
@@ -747,11 +935,14 @@ impl SolidWalker for Walker {
 /// extraction itself goes through the engine's streaming path instead.
 struct TarZstWorker<'a> {
     solid: &'a Solid,
+    threads: usize,
 }
 
 impl Worker for TarZstWorker<'_> {
     fn extract(&mut self, _unit: &Unit, sink: &mut dyn Sink) -> Result<()> {
-        let mut w = self.solid.walk(self.solid.from.as_ref())?;
+        let mut w = self
+            .solid
+            .walk_with_threads(self.solid.from.as_ref(), self.threads)?;
         loop {
             match w.next(BUF)? {
                 Event::Entry { item, done, .. } if item.kind == Kind::File => {
@@ -1167,5 +1358,42 @@ mod tests {
             err.contains("shorter") || err.contains("truncated") || err.contains("ends"),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn parallel_zstd_feed_matches_serial_and_handles_oversized_fallback() {
+        let (_dir, storage) = storage_of("two", "two");
+        let mut reader = storage.reader(None);
+        let len = reader.seek(SeekFrom::End(0)).unwrap();
+        let frames = parse_frames(&mut reader, len, 0).unwrap();
+        assert!(frames.len() >= 2);
+
+        let read_feed = |threads: usize, max_block_bytes: usize| -> Vec<u8> {
+            let mut feed = ZstdFeed::new(
+                Arc::clone(&storage),
+                frames.clone(),
+                0,
+                0,
+                threads,
+                max_block_bytes,
+            );
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; 1024];
+            loop {
+                let n = Feed::fill(&mut feed, &mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        };
+
+        let serial = read_feed(1, crate::archive::parallel::DEFAULT_MAX_BLOCK_BYTES);
+        let parallel = read_feed(4, crate::archive::parallel::DEFAULT_MAX_BLOCK_BYTES);
+        let fallback = read_feed(4, 16);
+        assert!(!serial.is_empty());
+        assert_eq!(serial, parallel);
+        assert_eq!(serial, fallback);
     }
 }

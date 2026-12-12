@@ -1,12 +1,12 @@
 //! ZIP compresses every entry on its own, so each entry is a unit.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use ::zip::extra_fields::ExtraField;
+use ::zip::extra_fields::{ExtendedTimestamp, Ntfs};
 use ::zip::read::{ArchiveOffset, Config, ZipArchiveMetadata};
 use ::zip::result::ZipError;
 use ::zip::{CompressionMethod, ZipArchive};
@@ -55,58 +55,117 @@ pub fn open(
     }
     let resuming = tail.clone();
     let mut zip = open_archive(move || storage.reader(tail.clone()))?;
-    let tail_start = match resuming {
-        Some(t) => t.start,
+    let (tail_start, utc_mtimes) = match resuming {
+        Some(t) => {
+            let utc_mtimes = zip
+                .central_directory_start()
+                .checked_sub(t.start)
+                .and_then(|o| usize::try_from(o).ok())
+                .and_then(|o| t.bytes.get(o..))
+                .map(|cd| extract_utc_mtimes_from_cd(cd, zip.len()))
+                .unwrap_or_default();
+            (t.start, utc_mtimes)
+        }
         None => fresh_checks(&mut zip, storage.reader(None))?,
     };
-    listing("zip", storage, zip, tail_start, password)
+    listing("zip", storage, zip, tail_start, utc_mtimes, password)
 }
 
 /// Refusals made before anything is touched, and where the tail starts:
 /// after the last entry's data. `records` reads the central directory the
 /// zip crate was given.
-fn fresh_checks<R: Read + Seek>(zip: &mut ZipArchive<R>, records: Reader) -> Result<u64> {
+fn fresh_checks<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    records: Reader,
+) -> Result<(u64, Vec<Option<SystemTime>>)> {
     if zip.has_overlapping_entries()? {
         bail!(
             "entries in this archive overlap, which in-place extraction \
              cannot handle safely"
         );
     }
-    check_records(records, zip.central_directory_start())?;
+    let utc_mtimes = check_records(
+        records,
+        zip.central_directory_start(),
+        zip.has_duplicate_names(),
+        zip.len(),
+    )?;
     let mut end = 0;
     for i in 0..zip.len() {
         let f = zip.by_index_raw(i)?;
         end = end.max(f.data_start().unwrap_or(f.header_start()) + f.compressed_size());
     }
-    Ok(end)
+    Ok((end, utc_mtimes))
+}
+
+/// Parses UTC modification time from a central directory record's extra
+/// field bytes: Extended Timestamp (`0x5455`, written by Info-ZIP zip) or
+/// NTFS (`0x000a`, written by 7-Zip and Windows tools). Truncated or
+/// malformed extra fields are skipped so callers fall back to DOS time.
+fn extract_utc_mtime(mut extra: &[u8]) -> Option<SystemTime> {
+    while extra.len() >= 4 {
+        let id = u16_at(extra, 0)?;
+        let len_u16 = u16_at(extra, 2)?;
+        let len = usize::from(len_u16);
+        let Some(body) = extra.get(4..4 + len) else {
+            break;
+        };
+        match id {
+            0x5455 => {
+                if let Ok(ts) =
+                    ExtendedTimestamp::try_from_reader(&mut Cursor::new(body), len_u16, false)
+                    && let Some(secs) = ts.mod_time()
+                {
+                    return Some(UNIX_EPOCH + Duration::from_secs(secs.into()));
+                }
+            }
+            0x000a => {
+                if let Ok(ntfs) = Ntfs::try_from_reader(&mut Cursor::new(body), len_u16)
+                    && let Some(t) = fsutil::from_filetime(ntfs.mtime())
+                {
+                    return Some(t);
+                }
+            }
+            _ => {}
+        }
+        extra = &extra[4 + len..];
+    }
+    None
+}
+
+/// Extracts UTC mtimes from an in-memory central directory slice.
+fn extract_utc_mtimes_from_cd(cd: &[u8], expected_len: usize) -> Vec<Option<SystemTime>> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut at = 0;
+    while at + 46 <= cd.len() {
+        let r = &cd[at..];
+        if u32_at(r, 0) != Some(CDFH) {
+            break;
+        }
+        let field = |i| u16_at(r, i).map_or(0, usize::from);
+        let name_len = field(28);
+        let extra_len = field(30);
+        let comment_len = field(32);
+        let len = 46 + name_len + extra_len + comment_len;
+        let Some(record) = r.get(..len) else {
+            break;
+        };
+        let extra = &record[46 + name_len..46 + name_len + extra_len];
+        out.push(extract_utc_mtime(extra));
+        at += len;
+    }
+    out
 }
 
 /// The units of an opened ZIP, plain or split: one per entry.
 fn listing<R: Read + Seek>(
     name: &'static str,
     storage: &Arc<Storage>,
-    mut zip: ZipArchive<R>,
+    zip: ZipArchive<R>,
     tail_start: u64,
+    utc_mtimes: Vec<Option<SystemTime>>,
     password: Option<&str>,
 ) -> Result<Opened> {
-    // The extended timestamp field (written by Info-ZIP zip) and the NTFS
-    // field (written by 7-Zip and Windows tools) hold the modification time
-    // in UTC; the DOS time beside them has no zone. An entry already
-    // truncated away on resume has no readable header and falls back.
-    let utc_mtimes: Vec<Option<SystemTime>> = (0..zip.len())
-        .map(|i| {
-            zip.by_index_raw(i).ok().and_then(|f| {
-                f.extra_data_fields().find_map(|field| match field {
-                    ExtraField::ExtendedTimestamp(t) => t
-                        .mod_time()
-                        .map(|secs| UNIX_EPOCH + Duration::from_secs(secs.into())),
-                    ExtraField::Ntfs(ntfs) => fsutil::from_filetime(ntfs.mtime()),
-                    _ => None,
-                })
-            })
-        })
-        .collect();
-
     let meta = zip.metadata();
     let mut units = Vec::with_capacity(meta.len());
     for index in 0..meta.len() {
@@ -273,33 +332,45 @@ impl Worker for ZipWorker<'_> {
 /// that read the first copy would show something other than what lands on
 /// disk. Also refuses a record on another disk than the first: a ZIP that is
 /// one file has only that one, and a split ZIP's records reach the crate
-/// rewritten to it (see [`open_split`]).
-fn check_records(reader: Reader, dir_start: u64) -> Result<()> {
+/// rewritten to it (see [`open_split`]). Returns each entry's UTC mtime from
+/// its central directory extra fields.
+fn check_records<R: Read + Seek>(
+    reader: R,
+    dir_start: u64,
+    check_duplicates: bool,
+    expected_len: usize,
+) -> Result<Vec<Option<SystemTime>>> {
     use std::io::BufReader;
 
     let mut r = BufReader::with_capacity(1 << 20, reader);
     r.seek(SeekFrom::Start(dir_start))?;
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = check_duplicates.then(|| std::collections::HashSet::with_capacity(expected_len));
+    let mut utc_mtimes = Vec::with_capacity(expected_len);
     let mut fixed = [0u8; 46];
+    let mut name = Vec::new();
+    let mut extra = Vec::new();
+    let mut scratch_record = Vec::new();
     loop {
         // The records end where the end records begin, or with the file.
         match r.read_exact(&mut fixed) {
             Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(utc_mtimes),
             Err(e) => return Err(e).context("reading the ZIP central directory"),
         }
         if u32_at(&fixed, 0) != Some(CDFH) {
-            return Ok(());
+            return Ok(utc_mtimes);
         }
         let len = |at| u16_at(&fixed, at).map_or(0, usize::from);
-        let mut name = vec![0; len(28)];
+        name.resize(len(28), 0);
         r.read_exact(&mut name)
             .context("reading the ZIP central directory")?;
-        let mut extra = vec![0; len(30)];
+        extra.resize(len(30), 0);
         r.read_exact(&mut extra)
             .context("reading the ZIP central directory")?;
         r.seek_relative(len(32) as i64)?;
-        if !seen.insert(name.clone()) {
+        if let Some(seen) = seen.as_mut()
+            && !seen.insert(name.clone())
+        {
             bail!(
                 "'{}' appears more than once in the archive; extraction refused",
                 String::from_utf8_lossy(&name)
@@ -308,10 +379,11 @@ fn check_records(reader: Reader, dir_start: u64) -> Result<()> {
         // A ZIP64 writer may saturate the disk to 0xFFFF and keep the real
         // one in the ZIP64 extra field.
         let disk = if len(34) == 0xFFFF {
-            let mut record = fixed.to_vec();
-            record.extend_from_slice(&name);
-            record.extend_from_slice(&extra);
-            record_values(&record).map_or(0xFFFF, |v| v.disk)
+            scratch_record.clear();
+            scratch_record.extend_from_slice(&fixed);
+            scratch_record.extend_from_slice(&name);
+            scratch_record.extend_from_slice(&extra);
+            record_values(&scratch_record).map_or(0xFFFF, |v| v.disk)
         } else {
             len(34) as u64
         };
@@ -324,6 +396,7 @@ fn check_records(reader: Reader, dir_start: u64) -> Result<()> {
                 disk + 1
             );
         }
+        utc_mtimes.push(extract_utc_mtime(&extra));
     }
 }
 
@@ -925,12 +998,19 @@ fn check_split_start(storage: &Storage) -> Result<()> {
 /// for an entry that spans segments is in a later one. A segment from
 /// another copy of the archive, or renamed into the wrong place, fails here,
 /// before anything is touched, rather than as a CRC error once the segments
-/// before it are freed.
-fn check_local_headers(storage: &Storage, index: &SplitIndex) -> Result<()> {
+/// before it are freed. Also verifies that entries do not overlap and that
+/// no entry's data runs past `index.cd_start`, returning the end of the last
+/// entry's data.
+fn check_local_headers(storage: &Storage, index: &SplitIndex) -> Result<u64> {
     let mut r = storage.reader(None);
+    let mut local = Vec::new();
+    let mut desc = [0u8; 8];
+    let mut ranges = Vec::with_capacity(index.entries.len());
+    let mut end = 0u64;
     for (header, range) in &index.entries {
         let record = &index.records[range.clone()];
-        let name = &record[46..46 + u16_at(record, 28).map_or(0, usize::from)];
+        let name_len = u16_at(record, 28).map_or(0, usize::from);
+        let name = &record[46..46 + name_len];
         let wrong = || {
             Damaged(anyhow!(
                 "'{}' is not where the index of this split ZIP says, or differs from it, so a \
@@ -939,33 +1019,68 @@ fn check_local_headers(storage: &Storage, index: &SplitIndex) -> Result<()> {
                 String::from_utf8_lossy(name)
             ))
         };
-        let local = read_at(&mut r, *header, 30 + name.len()).map_err(|_| wrong())?;
+        local.resize(30 + name_len, 0);
+        r.seek(SeekFrom::Start(*header)).map_err(|_| wrong())?;
+        r.read_exact(&mut local).map_err(|_| wrong())?;
         let flags = u16_at(&local, 6).unwrap_or(0);
         if u32_at(&local, 0) != Some(LOCAL)
             || u16_at(&local, 8) != u16_at(record, 10)
             || flags & 1 != u16_at(record, 8).unwrap_or(0) & 1
+            || u16_at(&local, 26) != Some(name_len as u16)
             || &local[30..] != name
         {
             return Err(wrong().into());
         }
+        let v = record_values(record).ok_or_else(wrong)?;
+        let local_extra_len = u64::from(u16_at(&local, 28).unwrap_or(0));
+        let data_start = header
+            .checked_add(30)
+            .and_then(|d| d.checked_add(name_len as u64))
+            .and_then(|d| d.checked_add(local_extra_len))
+            .ok_or_else(wrong)?;
+        let data_end = data_start.checked_add(v.compressed).ok_or_else(wrong)?;
         let crc = u32_at(record, 16);
         let found = if flags & 0x0008 == 0 {
             u32_at(&local, 14)
         } else {
-            let v = record_values(record).ok_or_else(wrong)?;
-            let data_end = (header + 30 + name.len() as u64)
-                .checked_add(u64::from(u16_at(&local, 28).unwrap_or(0)))
-                .and_then(|d| d.checked_add(v.compressed))
-                .ok_or_else(wrong)?;
-            let d = read_at(&mut r, data_end, 8).map_err(|_| wrong())?;
-            if u32_at(&d, 0) == Some(DESCRIPTOR) {
-                u32_at(&d, 4)
+            r.seek(SeekFrom::Start(data_end)).map_err(|_| wrong())?;
+            r.read_exact(&mut desc).map_err(|_| wrong())?;
+            if u32_at(&desc, 0) == Some(DESCRIPTOR) {
+                u32_at(&desc, 4)
             } else {
-                u32_at(&d, 0)
+                u32_at(&desc, 0)
             }
         };
         if found != crc {
             return Err(wrong().into());
+        }
+        end = end.max(data_end);
+        ranges.push((*header, data_end));
+    }
+    ranges.sort_unstable_by_key(|&(start, _)| start);
+    if ranges.windows(2).any(|w| w[0].1 > w[1].0) {
+        bail!(
+            "entries in this archive overlap, which in-place extraction \
+             cannot handle safely"
+        );
+    }
+    if end > index.cd_start {
+        return Err(damaged("an entry's data runs into the central directory"));
+    }
+    Ok(end)
+}
+
+/// Checks for duplicate entry names in a split ZIP's central directory.
+fn check_split_duplicates(index: &SplitIndex) -> Result<()> {
+    let mut seen = std::collections::HashSet::with_capacity(index.entries.len());
+    for (_, range) in &index.entries {
+        let record = &index.records[range.clone()];
+        let name = &record[46..46 + u16_at(record, 28).map_or(0, usize::from)];
+        if !seen.insert(name) {
+            bail!(
+                "'{}' appears more than once in the archive; extraction refused",
+                String::from_utf8_lossy(name)
+            );
         }
     }
     Ok(())
@@ -1029,7 +1144,7 @@ pub fn open_split(
             bytes: normalized,
         },
     });
-    let mut zip = ZipArchive::with_config(
+    let zip = ZipArchive::with_config(
         Config {
             archive_offset: ArchiveOffset::Known(0),
         },
@@ -1040,12 +1155,10 @@ pub fn open_split(
     let tail_start = match &saved {
         Some(t) => t.start,
         None => {
-            let end = fresh_checks(&mut zip, storage.reader(Some(tail.clone())))?;
-            if end > index.cd_start {
-                return Err(damaged("an entry's data runs into the central directory"));
+            if zip.has_duplicate_names() {
+                check_split_duplicates(&index)?;
             }
-            check_local_headers(storage, &index)?;
-            end
+            check_local_headers(storage, &index)?
         }
     };
     // What the crate reads must be the index checked above.
@@ -1060,7 +1173,19 @@ pub fn open_split(
     if !same {
         return Err(damaged("the zip library reads it differently"));
     }
-    listing(SPLIT, storage, zip, tail_start, password)
+    let utc_mtimes: Vec<Option<SystemTime>> = index
+        .entries
+        .iter()
+        .map(|(_, range)| {
+            let record = &index.records[range.clone()];
+            let name_len = u16_at(record, 28).map_or(0, usize::from);
+            let extra_len = u16_at(record, 30).map_or(0, usize::from);
+            record
+                .get(46 + name_len..46 + name_len + extra_len)
+                .and_then(extract_utc_mtime)
+        })
+        .collect();
+    listing(SPLIT, storage, zip, tail_start, utc_mtimes, password)
 }
 
 /// [`rebuild_index`] for a native split ZIP. The records of the entries
@@ -1471,5 +1596,196 @@ mod tests {
             let want = index.entries.iter().filter(|(h, _)| *h < keep).count();
             assert_eq!(back.entries.len(), want, "{keep}");
         }
+    }
+
+    #[allow(deprecated)]
+    fn zip_with_extra_mtime(id: u16, body: &[u8]) -> Vec<u8> {
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+        let mut opts =
+            ::zip::write::FullFileOptions::default().compression_method(CompressionMethod::Stored);
+        opts.add_extra_data(id, body, false).unwrap();
+        w.start_file("entry.txt", opts).unwrap();
+        w.write_all(&vec![0xAB; 128 * 1024]).unwrap();
+        w.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn extracts_extended_timestamp_and_ntfs_mtimes_fresh_and_resumed() {
+        // ExtendedTimestamp (0x5455): flags = 0x01 (mtime present), mtime = 1_700_000_000u32
+        let ext_ts_secs = 1_700_000_000u32;
+        let mut ext_body = vec![0x01];
+        ext_body.extend_from_slice(&ext_ts_secs.to_le_bytes());
+        let ext_zip = zip_with_extra_mtime(0x5455, &ext_body);
+
+        // NTFS (0x000a): 4 reserved bytes, tag 0x0001 (2 bytes), size 24 (2 bytes),
+        // mtime (u64), atime (u64), ctime (u64).
+        // FILETIME for 1_700_000_123s since UNIX_EPOCH:
+        let ntfs_secs = 1_700_000_123u64;
+        let filetime = (ntfs_secs + 11_644_473_600) * 10_000_000;
+        let mut ntfs_body = Vec::new();
+        ntfs_body.extend_from_slice(&0u32.to_le_bytes());
+        ntfs_body.extend_from_slice(&0x0001u16.to_le_bytes());
+        ntfs_body.extend_from_slice(&24u16.to_le_bytes());
+        ntfs_body.extend_from_slice(&filetime.to_le_bytes());
+        ntfs_body.extend_from_slice(&0u64.to_le_bytes());
+        ntfs_body.extend_from_slice(&0u64.to_le_bytes());
+        let ntfs_zip = zip_with_extra_mtime(0x000a, &ntfs_body);
+
+        let dir = std::env::temp_dir().join(format!("hatchzip-zip-mtime-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (label, bytes, expected_secs) in [
+            ("ext", ext_zip, u64::from(ext_ts_secs)),
+            ("ntfs", ntfs_zip, ntfs_secs),
+        ] {
+            let path = dir.join(format!("{label}.zip"));
+            std::fs::write(&path, &bytes).unwrap();
+            let storage = Arc::new(Storage::open(&path, false).unwrap());
+            let fresh = open(&storage, None, None).unwrap();
+            let want = UNIX_EPOCH + Duration::from_secs(expected_secs);
+            assert_eq!(fresh.units[0].items[0].mtime, Some(want), "{label} fresh");
+
+            // Resumed open with saved tail covering [tail_start..]: even with the
+            // archive file truncated to 0 bytes on disk, open succeeds using only
+            // the in-memory tail and preserves UTC mtimes.
+            let tail = Arc::new(Tail {
+                start: fresh.tail_start,
+                bytes: bytes[fresh.tail_start as usize..].to_vec(),
+            });
+            std::fs::write(&path, []).unwrap();
+            let resumed_storage = Arc::new(
+                Storage::from_parts(&[(path.clone(), bytes.len() as u64)], false).unwrap(),
+            );
+            let resumed = open(&resumed_storage, Some(tail), None).unwrap();
+            assert_eq!(
+                resumed.units[0].items[0].mtime,
+                Some(want),
+                "{label} resumed"
+            );
+        }
+
+        // Malformed/truncated extra field falls back gracefully to None.
+        assert_eq!(extract_utc_mtime(&[0x55, 0x54, 0x10, 0x00, 0x01]), None);
+        assert_eq!(
+            extract_utc_mtime(&[0x0a, 0x00, 0x02, 0x00, 0x00, 0x00]),
+            None
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_records_refuses_duplicates_and_nonzero_disk() {
+        let mut w = ZipWriter::new(Cursor::new(Vec::new()));
+        let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        w.start_file("a.txt", opts).unwrap();
+        w.write_all(b"one").unwrap();
+        w.start_file("b.txt", opts).unwrap();
+        w.write_all(b"two").unwrap();
+        let bytes = w.finish().unwrap().into_inner();
+        let z = ZipArchive::new(Cursor::new(bytes.clone())).unwrap();
+        let cd_start = z.central_directory_start();
+
+        // Patch second CD record's disk field (offset 34) to 1.
+        let mut nonzero = bytes.clone();
+        let first_len = 46
+            + u16_at(&nonzero, cd_start as usize + 28).unwrap() as usize
+            + u16_at(&nonzero, cd_start as usize + 30).unwrap() as usize
+            + u16_at(&nonzero, cd_start as usize + 32).unwrap() as usize;
+        let second = cd_start as usize + first_len;
+        nonzero[second + 34..second + 36].copy_from_slice(&1u16.to_le_bytes());
+        let err = check_records(Cursor::new(nonzero), cd_start, false, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("part 2 of a split ZIP"), "{err}");
+
+        // Patch second CD record's name from "b.txt" to "a.txt" to simulate duplicate name.
+        let mut dup = bytes;
+        dup[second + 46..second + 51].copy_from_slice(b"a.txt");
+        let err = check_records(Cursor::new(dup), cd_start, true, 2)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("appears more than once"), "{err}");
+    }
+
+    #[test]
+    fn open_split_scans_local_headers_once_and_refuses_overlaps_and_duplicates() {
+        let (zip, files) = many_files();
+        let (joined, parts) = split_set(&zip, 7_000, false);
+
+        let dir = std::env::temp_dir().join(format!("hatchzip-split-scan-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let last = parts.len() - 1;
+        let mut paths = Vec::new();
+        for (i, p) in parts.iter().enumerate() {
+            let name = if i == last {
+                "game.zip".to_string()
+            } else {
+                format!("game.z{:02}", i + 1)
+            };
+            let path = dir.join(name);
+            let slice = &joined[p.start as usize..(p.start + p.len) as usize];
+            std::fs::write(&path, slice).unwrap();
+            paths.push(path);
+        }
+
+        let storage = Arc::new(Storage::open(&paths[0], false).unwrap());
+        let opened = open_split(&storage, None, None).unwrap();
+        assert_eq!(opened.units.len(), files.len());
+
+        // Single local-header scan: bytes read should be split-start (4) + EOCD window +
+        // central directory + normalized CD (served from memory tail) + one 30+name_len read per entry.
+        let local_header_bytes: u64 = files.iter().map(|(n, _)| 30 + n.len() as u64).sum();
+        let index = parse_split(&mut read_joined(&joined), 0, &parts).unwrap();
+        let normalized_len = normalize(&index).unwrap().len() as u64;
+        let cd_bytes = index.records.len() as u64;
+        let eocd_window = (joined.len() as u64).min(END_SEARCH);
+        let expected_max = 4 + eocd_window + cd_bytes + normalized_len * 2 + local_header_bytes;
+        let read_bytes = storage.reads().done.load(Ordering::Relaxed);
+        assert!(
+            read_bytes <= expected_max,
+            "split open read {read_bytes} bytes, expected <= {expected_max}"
+        );
+
+        // Resumed open_split with saved tail reads only from in-memory tail (even if
+        // segment data below tail_start is wiped on disk).
+        let tail = Arc::new(Tail {
+            start: opened.tail_start,
+            bytes: joined[opened.tail_start as usize..].to_vec(),
+        });
+        let before = storage.reads().done.load(Ordering::Relaxed);
+        let resumed = open_split(&storage, Some(tail), None).unwrap();
+        assert!(
+            storage.reads().done.load(Ordering::Relaxed) - before <= normalized_len * 2,
+            "resumed split open should only read normalized tail"
+        );
+        assert_eq!(resumed.units.len(), files.len());
+
+        // Overlapping split ZIP entries: point entry 1's header_start to entry 0's header_start
+        // (same name/content check passes because we point to entry 0 and clone entry 0's record
+        // with a different name? Better: mutate entry 0's compressed size in CD so its range
+        // overlaps entry 1's local header).
+        let mut overlap_index = parse_split(&mut read_joined(&joined), 0, &parts).unwrap();
+        let r0 = overlap_index.entries[0].1.clone();
+        // Entry 0 is stored and starts at header0; inflate compressed_size so data_end > header1.
+        let gap = overlap_index.entries[1].0 - overlap_index.entries[0].0;
+        let big = (gap + 10) as u32;
+        overlap_index.records[r0.start + 20..r0.start + 24].copy_from_slice(&big.to_le_bytes());
+        let err = check_local_headers(&storage, &overlap_index)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("overlap"), "{err}");
+
+        // Duplicate name in split ZIP index.
+        let mut dup_index = parse_split(&mut read_joined(&joined), 0, &parts).unwrap();
+        let r0_dup = dup_index.entries[0].1.clone();
+        dup_index.entries.push((dup_index.entries[0].0, r0_dup));
+        let err = check_split_duplicates(&dup_index).unwrap_err().to_string();
+        assert!(err.contains("appears more than once"), "{err}");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
