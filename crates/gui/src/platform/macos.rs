@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use block2::DynBlock;
 use objc2::ffi;
@@ -18,7 +19,7 @@ use objc2_foundation::{
 use slint::winit_030::WinitWindowAccessor;
 use slint::winit_030::winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
-use crate::drag::{Drag, Source};
+use crate::drag::{Drag, PromiseBatch};
 
 /// The settings switch, named after this system's file manager.
 pub const SHELL_MENU_NAME: super::ShellMenuName = super::ShellMenuName::Finder;
@@ -118,7 +119,7 @@ pub const DRAG_LIMIT: Option<u64> = None;
 
 /// One entry the Finder is promised.
 struct PromiseIvars {
-    source: Source,
+    batch: Arc<PromiseBatch>,
     entry: PathBuf,
     name: String,
     /// Where the Finder's request to write it is served: not the main
@@ -155,11 +156,14 @@ define_class!(
         ) {
             let promise = self.ivars();
             let written = match url.to_file_path() {
-                Some(dest) => crate::drag::write_promise(&promise.source, &promise.entry, &dest),
-                None => Err(anyhow::anyhow!(
-                    "{} was dropped somewhere that is not a folder",
-                    promise.name
-                )),
+                Some(dest) => promise.batch.write(&promise.entry, &dest),
+                None => {
+                    promise.batch.skip_one();
+                    Err(anyhow::anyhow!(
+                        "{} was dropped somewhere that is not a folder",
+                        promise.name
+                    ))
+                }
             };
             match written {
                 Ok(()) => done.call((std::ptr::null_mut(),)),
@@ -266,6 +270,16 @@ fn start_drag(window: &slint::winit_030::winit::window::Window, drag: &Drag) -> 
     // borrowed here on the main thread while the window handles an event.
     let view: &NSView = unsafe { appkit.ns_view.cast::<NSView>().as_ref() };
     let at = view.convertPoint_fromView(event.locationInWindow(), None);
+    let batch_entries: Vec<PathBuf> = drag
+        .entries
+        .iter()
+        .filter(|e| e.path.file_name().is_some())
+        .map(|e| e.path.clone())
+        .collect();
+    if batch_entries.is_empty() {
+        return false;
+    }
+    let batch = Arc::new(PromiseBatch::new(drag.source.clone(), batch_entries));
     let queue = NSOperationQueue::new();
     let workspace = NSWorkspace::sharedWorkspace();
     let mut items = Vec::new();
@@ -274,7 +288,7 @@ fn start_drag(window: &slint::winit_030::winit::window::Window, drag: &Drag) -> 
             continue;
         };
         let promise = Promise::new(PromiseIvars {
-            source: drag.source.clone(),
+            batch: batch.clone(),
             entry: entry.path.clone(),
             name: name.to_string_lossy().into_owned(),
             queue: queue.clone(),

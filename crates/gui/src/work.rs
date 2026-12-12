@@ -6,8 +6,8 @@
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use hatchzip_core::archive::storage::Reads;
@@ -42,6 +42,11 @@ impl Counters {
 /// The files a finished run wrote, made absolute.
 pub type Written = Arc<HashSet<PathBuf>>;
 
+/// An already-open read-only [`Job`] shared between the main window, space-plan
+/// threads, and the worker thread so extract and test can reuse it without
+/// re-opening the archive.
+pub type SharedJob = Arc<Mutex<Option<Job>>>;
+
 /// No `Debug`: a request can carry a password.
 #[derive(Clone)]
 pub enum Request {
@@ -71,10 +76,14 @@ pub enum Request {
         /// again before it starts. Its output is not scanned again, one
         /// level only.
         nested: Option<Written>,
+        /// An open read-only job handed off from the main window.
+        job: Option<SharedJob>,
     },
     Test {
         archive: PathBuf,
         password: Option<String>,
+        /// An open read-only job borrowed from the main window.
+        job: Option<SharedJob>,
     },
     /// Stops for good: turns a half-extracted archive back into a normal one.
     Restore { archive: PathBuf },
@@ -113,6 +122,14 @@ impl Request {
     pub fn set_password(&mut self, p: String) {
         match self {
             Self::Extract { password, .. } | Self::Test { password, .. } => *password = Some(p),
+            Self::Restore { .. } => {}
+        }
+    }
+
+    /// Attaches an already-open read-only job to this request.
+    pub fn set_job(&mut self, shared: SharedJob) {
+        match self {
+            Self::Extract { job, .. } | Self::Test { job, .. } => *job = Some(shared),
             Self::Restore { .. } => {}
         }
     }
@@ -207,6 +224,7 @@ pub fn run(
             existing,
             only,
             nested,
+            job,
         } => extract(
             archive,
             output.clone(),
@@ -224,16 +242,22 @@ pub fn run(
                 password: password.clone(),
                 ask,
             },
+            job.as_ref(),
             replace,
             counters,
             send,
         ),
-        Request::Test { archive, password } => test(
+        Request::Test {
+            archive,
+            password,
+            job,
+        } => test(
             archive,
             Secret {
                 password: password.clone(),
                 ask,
             },
+            job.as_ref(),
             counters,
             send,
         ),
@@ -310,11 +334,13 @@ struct Choices {
     nested: Option<Written>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn extract(
     archive: &Path,
     output: Output,
     choices: Choices,
     secret: Secret,
+    existing_job: Option<&SharedJob>,
     replace: Confirm,
     counters: &Arc<Counters>,
     send: &dyn Fn(Update),
@@ -360,16 +386,27 @@ fn extract(
     let output = if here { Output::Default } else { output };
     let kept: Vec<PathBuf>;
     let mut resumed = false;
-    let opened = open(
-        &primary,
-        &paths,
-        output,
-        only.as_deref(),
-        true,
-        secret,
-        counters,
-        send,
-    )?;
+    // Wait for any in-flight space-plan thread to release the shared job, then
+    // take it out and promote it in place when the archive on disk is unchanged.
+    let reused = match existing_job.and_then(|s| s.lock().ok().and_then(|mut g| g.take())) {
+        Some(job) => {
+            session::promote_for_extract(job, &primary, &paths, output.clone(), only.as_deref())?
+        }
+        None => None,
+    };
+    let opened = match reused {
+        Some((job, out)) => State::Fresh(job, out),
+        None => open(
+            &primary,
+            &paths,
+            output,
+            only.as_deref(),
+            true,
+            secret,
+            counters,
+            send,
+        )?,
+    };
     let (job, journal) = match opened {
         State::Orphan(mut journal) => {
             let warning = engine::finish_orphaned(&mut journal, &paths)?;
@@ -558,11 +595,21 @@ fn extract(
 fn test(
     archive: &Path,
     secret: Secret,
+    existing_job: Option<&SharedJob>,
     counters: &Arc<Counters>,
     send: &dyn Fn(Update),
 ) -> Result<()> {
     send(Update::Checking);
     let (primary, paths) = session::locate(archive)?;
+    if let Some(shared) = existing_job {
+        let guard = shared.lock().expect("job lock poisoned");
+        if let Some(job) = guard
+            .as_ref()
+            .filter(|j| session::can_reuse_for_test(j, &primary, &paths))
+        {
+            return run_test_job(job, counters, send);
+        }
+    }
     let job = match open(
         &primary,
         &paths,
@@ -578,13 +625,17 @@ fn test(
             "this archive is partially extracted and cannot be tested. Resume or restore it first"
         ),
     };
+    run_test_job(&job, counters, send)
+}
+
+fn run_test_job(job: &Job, counters: &Arc<Counters>, send: &dyn Fn(Update)) -> Result<()> {
     let sfv = session::check_sfv(&job.storage, &|| counters.stop.load(Ordering::Relaxed));
     if sfv.is_err() && counters.stop.load(Ordering::Relaxed) {
         send(Update::Paused);
         return Ok(());
     }
     sfv?;
-    verify(&job, counters, send).context("the archive is damaged")?;
+    verify(job, counters, send).context("the archive is damaged")?;
     send(Update::Tested(job.item_count()));
     Ok(())
 }
@@ -646,6 +697,7 @@ mod tests {
             existing: Existing::Ask,
             only: None,
             nested: None,
+            job: None,
         };
         assert!(extract.set_keep_free(500_000_000));
         match extract {
@@ -655,6 +707,7 @@ mod tests {
         let mut test = Request::Test {
             archive: "/games/game.zip".into(),
             password: None,
+            job: None,
         };
         assert!(!test.set_keep_free(0));
     }
@@ -687,6 +740,7 @@ mod tests {
         let request = Request::Test {
             archive: archive.clone(),
             password: None,
+            job: None,
         };
         assert_eq!(collect(&request, &counters), ["checking", "paused"]);
         assert!(!session::locate(&archive).unwrap().1.exists());
@@ -1311,6 +1365,7 @@ mod tests {
         let test = Request::Test {
             archive,
             password: None,
+            job: None,
         };
         assert_eq!(
             collect(&test, &counters),
@@ -1381,6 +1436,7 @@ mod tests {
             existing: Existing::Ask,
             only: None,
             nested: None,
+            job: None,
         }
     }
 
@@ -1396,6 +1452,7 @@ mod tests {
             existing: Existing::Ask,
             only: None,
             nested: None,
+            job: None,
         }
     }
 
@@ -1470,6 +1527,7 @@ mod tests {
             &Request::Test {
                 archive: archive.clone(),
                 password: None,
+                job: None,
             },
             &counters,
         );
@@ -1650,6 +1708,7 @@ mod tests {
             existing: Existing::Ask,
             only: None,
             nested: None,
+            job: None,
         };
         assert_eq!(collect(&request, &counters), ["checking", "no space"]);
         assert!(!session::locate(&archive).unwrap().1.exists());
@@ -1664,6 +1723,7 @@ mod tests {
         let request = Request::Test {
             archive: bogus,
             password: None,
+            job: None,
         };
         let updates = collect(&request, &counters);
         assert_eq!(updates.len(), 2);
@@ -1678,6 +1738,7 @@ mod tests {
         let test = Request::Test {
             archive: archive.clone(),
             password: None,
+            job: None,
         };
         let (updates, asked) = collect_asking(&test, &counters, &[Some("nope"), Some("hunter2")]);
         assert_eq!(asked, [false, true], "first needed, then wrong");
@@ -1702,5 +1763,343 @@ mod tests {
             std::fs::read(dir.path().join("out/data/file7.bin")).unwrap(),
             vec![7u8; 10_700]
         );
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_compressed_tar_handoff() {
+        use std::process::Command;
+        use std::time::Instant;
+
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir(&src).unwrap();
+        // 32 MiB of repetitive text compresses small and takes measurable CPU to decode.
+        let line = b"The quick brown fox jumps over the lazy dog 0123456789abcdef\n";
+        let mut payload = Vec::with_capacity(4 * 1024 * 1024);
+        while payload.len() < 4 * 1024 * 1024 {
+            payload.extend_from_slice(line);
+        }
+        for i in 0..8 {
+            std::fs::write(src.join(format!("chunk_{i}.txt")), &payload).unwrap();
+        }
+        let archive = dir.path().join("sample.tar.gz");
+        let status = Command::new("tar")
+            .args([
+                "-czf",
+                archive.to_str().unwrap(),
+                "-C",
+                src.to_str().unwrap(),
+                ".",
+            ])
+            .status()
+            .expect("tar command available");
+        assert!(status.success());
+        let archive_size = std::fs::metadata(&archive).unwrap().len();
+
+        let (primary, paths) = session::locate(&archive).unwrap();
+        let load_reads = Arc::new(Reads::default());
+        let t_load = Instant::now();
+        let (State::Fresh(job, _), _) = session::open_encrypted(
+            &primary,
+            &paths,
+            Output::Default,
+            None,
+            false,
+            None,
+            &load_reads,
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected fresh state");
+        };
+        let load_elapsed = t_load.elapsed();
+        let load_bytes = load_reads.done.load(Ordering::Relaxed);
+        let shared: SharedJob = Arc::new(Mutex::new(Some(job)));
+
+        // Measure Test startup (from start of work::run until Update::Verifying).
+        let counters = Arc::new(Counters::default());
+        let test_req = Request::Test {
+            archive: archive.clone(),
+            password: None,
+            job: Some(shared.clone()),
+        };
+        let t_test = Instant::now();
+        let test_startup = Mutex::new(None);
+        let opens_before_test = session::open_count();
+        run(
+            &test_req,
+            &counters,
+            &|u| {
+                if matches!(u, Update::Verifying) {
+                    *test_startup.lock().unwrap() = Some(t_test.elapsed());
+                }
+            },
+            &mut |_| None,
+            &mut |_, _, _| None,
+        );
+        let test_opens = session::open_count() - opens_before_test;
+        let test_startup = test_startup.lock().unwrap().unwrap();
+        assert_eq!(test_opens, 0, "test should reuse open job");
+
+        // Measure Extract startup (from start of work::run until Update::Working).
+        let out = dir.path().join("out");
+        let counters = Arc::new(Counters::default());
+        let extract_req = Request::Extract {
+            archive: archive.clone(),
+            output: Output::Named(out),
+            keep_free: 0,
+            verify_first: false,
+            keep_archive: true,
+            password: None,
+            here: false,
+            existing: Existing::Replace,
+            only: None,
+            nested: None,
+            job: Some(shared),
+        };
+        let t_ext = Instant::now();
+        let extract_startup = Mutex::new(None);
+        let opens_before_extract = session::open_count();
+        run(
+            &extract_req,
+            &counters,
+            &|u| {
+                if matches!(u, Update::Working { .. }) {
+                    *extract_startup.lock().unwrap() = Some(t_ext.elapsed());
+                }
+            },
+            &mut |_| None,
+            &mut |_, _, _| None,
+        );
+        let extract_opens = session::open_count() - opens_before_extract;
+        let extract_startup = extract_startup.lock().unwrap().unwrap();
+        assert_eq!(extract_opens, 0, "extract should reuse open job");
+
+        println!(
+            "bench_compressed_tar_handoff (archive={} bytes): load={:?} (read {} bytes), test_to_verifying={:?} (opens={}), extract_to_working={:?} (opens={})",
+            archive_size,
+            load_elapsed,
+            load_bytes,
+            test_startup,
+            test_opens,
+            extract_startup,
+            extract_opens
+        );
+    }
+
+    #[test]
+    fn reusing_open_job_avoids_reopening_for_test_and_extract() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_zip(dir.path(), None);
+        let (primary, paths) = session::locate(&archive).unwrap();
+        let (State::Fresh(job, _), _) = session::open_encrypted(
+            &primary,
+            &paths,
+            Output::Default,
+            None,
+            false,
+            None,
+            &Arc::default(),
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected fresh job");
+        };
+        let shared: SharedJob = Arc::new(Mutex::new(Some(job)));
+
+        // Test borrows the open job without calling session::open and leaves it reusable.
+        let counters = Arc::new(Counters::default());
+        let opens_before = session::open_count();
+        let test_req = Request::Test {
+            archive: archive.clone(),
+            password: None,
+            job: Some(shared.clone()),
+        };
+        assert_eq!(
+            collect(&test_req, &counters),
+            ["checking", "verifying", "tested 21"]
+        );
+        assert_eq!(
+            session::open_count() - opens_before,
+            0,
+            "test must reuse the open read-only job"
+        );
+        assert!(
+            shared.lock().unwrap().is_some(),
+            "test must leave the job available for back/extract"
+        );
+
+        // Extract promotes the same job in place without calling session::open.
+        let out = dir.path().join("out");
+        let counters = Arc::new(Counters::default());
+        let opens_before = session::open_count();
+        let mut ext_req = extract(&archive, Some(out.clone()), false);
+        ext_req.set_job(shared);
+        assert_eq!(
+            collect(&ext_req, &counters),
+            ["checking", "planned", "working", "extracted"]
+        );
+        assert_eq!(
+            session::open_count() - opens_before,
+            0,
+            "extract must promote the open job without reopening"
+        );
+        assert!(!archive.exists());
+        assert_eq!(
+            std::fs::read(out.join("data/file7.bin")).unwrap(),
+            vec![7u8; 10_700]
+        );
+    }
+
+    #[test]
+    fn reusing_open_job_supports_partial_selection_without_reopening() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_zip(dir.path(), None);
+        let before = std::fs::read(&archive).unwrap();
+        let (primary, paths) = session::locate(&archive).unwrap();
+        let (State::Fresh(job, _), _) = session::open_encrypted(
+            &primary,
+            &paths,
+            Output::Default,
+            None,
+            false,
+            None,
+            &Arc::default(),
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected fresh job");
+        };
+        let shared: SharedJob = Arc::new(Mutex::new(Some(job)));
+
+        let out = dir.path().join("out");
+        let counters = Arc::new(Counters::default());
+        let opens_before = session::open_count();
+        let req = Request::Extract {
+            archive: archive.clone(),
+            output: Output::Named(out.clone()),
+            keep_free: 0,
+            verify_first: false,
+            keep_archive: true,
+            password: None,
+            here: false,
+            existing: Existing::Ask,
+            only: Some(vec![PathBuf::from("data/file3.bin")]),
+            nested: None,
+            job: Some(shared),
+        };
+        assert_eq!(
+            collect(&req, &counters),
+            [
+                "checking",
+                "planned",
+                "working, keeping the archive",
+                "extracted, archive kept"
+            ]
+        );
+        assert_eq!(
+            session::open_count() - opens_before,
+            0,
+            "partial extract must reuse the open job"
+        );
+        assert_eq!(std::fs::read(&archive).unwrap(), before);
+        assert_eq!(
+            std::fs::read(out.join("data/file3.bin")).unwrap(),
+            vec![3u8; 10_300]
+        );
+        assert!(!out.join("data/file0.bin").exists());
+    }
+
+    #[test]
+    fn modified_archive_between_load_and_extract_falls_back_to_fresh_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = zip_with(dir.path(), "game.zip", &[("old.txt", b"old")]);
+        let (primary, paths) = session::locate(&archive).unwrap();
+        let (State::Fresh(job, _), _) = session::open_encrypted(
+            &primary,
+            &paths,
+            Output::Default,
+            None,
+            false,
+            None,
+            &Arc::default(),
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected fresh job");
+        };
+        let shared: SharedJob = Arc::new(Mutex::new(Some(job)));
+
+        // Replace the archive on disk with a different length and contents.
+        let _ = zip_with(
+            dir.path(),
+            "game.zip",
+            &[("new.txt", b"fresh replacement payload")],
+        );
+
+        let out = dir.path().join("out");
+        let counters = Arc::new(Counters::default());
+        let opens_before = session::open_count();
+        let mut req = keep(&archive, Some(out.clone()));
+        req.set_job(shared);
+        assert_eq!(
+            collect(&req, &counters),
+            [
+                "checking",
+                "planned",
+                "working, keeping the archive",
+                "extracted, archive kept"
+            ]
+        );
+        assert_eq!(
+            session::open_count() - opens_before,
+            1,
+            "stale archive must fall back to a fresh open"
+        );
+        assert_eq!(
+            std::fs::read(out.join("new.txt")).unwrap(),
+            b"fresh replacement payload"
+        );
+        assert!(!out.join("old.txt").exists());
+    }
+
+    #[test]
+    fn journal_added_between_load_and_test_falls_back_to_fresh_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = zip_with(dir.path(), "game.zip", &[("a.txt", b"hello")]);
+        let (primary, paths) = session::locate(&archive).unwrap();
+        let (State::Fresh(job, _), _) = session::open_encrypted(
+            &primary,
+            &paths,
+            Output::Default,
+            None,
+            false,
+            None,
+            &Arc::default(),
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected fresh job");
+        };
+        let shared: SharedJob = Arc::new(Mutex::new(Some(job)));
+
+        // A journal appears next to the archive after load.
+        std::fs::write(&paths.journal, b"{}").unwrap();
+
+        let counters = Arc::new(Counters::default());
+        let opens_before = session::open_count();
+        let req = Request::Test {
+            archive: archive.clone(),
+            password: None,
+            job: Some(shared),
+        };
+        let updates = collect(&req, &counters);
+        assert_eq!(
+            session::open_count() - opens_before,
+            1,
+            "journal presence must trigger fallback to fresh open"
+        );
+        assert!(updates.last().is_some_and(|u| u.starts_with("failed: ")));
     }
 }
