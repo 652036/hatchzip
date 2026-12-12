@@ -309,27 +309,76 @@ pub struct NewIndex {
     pub new_last: bool,
 }
 
+/// Maximum number of entries accepted during an archive scan or build,
+/// keeping in-memory metadata tables bounded on crafted archives.
+pub(crate) const MAX_SCAN_ENTRIES: usize = 100_000;
+
+/// Base decompressed byte floor allowed during `archive::scan` before
+/// amplification-ratio checks apply, so small archives with highly
+/// compressible payloads (such as test fixtures of zeros) still pass.
+const MAX_SCAN_BASE_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Maximum decompressed-to-compressed ratio allowed during `archive::scan`
+/// above `MAX_SCAN_BASE_BYTES`.
+const MAX_SCAN_RATIO: u64 = 10_000;
+
+/// Hard ceiling on total decompressed bytes scanned in one pass.
+const MAX_SCAN_BYTES: u64 = 1 << 40;
+
 /// Lists the entries of a [`SolidStream`]'s walk from `from` once to the
 /// end, and measures how the output runs ahead of the decoded bytes, which
 /// the space check needs. Damage found here, in the pass that runs before
 /// anything is touched and again from the resume point of a resumed run,
 /// stops the run.
-fn scan(solid: &dyn SolidStream, from: Option<&Resume>) -> Result<(Vec<Item>, Profile)> {
+fn scan(
+    solid: &dyn SolidStream,
+    from: Option<&Resume>,
+    compressed_len: u64,
+) -> Result<(Vec<Item>, Profile)> {
     let from_byte = from.map_or(0, |r| r.bit / 8);
+    let max_bytes = compressed_len
+        .saturating_mul(MAX_SCAN_RATIO)
+        .clamp(MAX_SCAN_BASE_BYTES, MAX_SCAN_BYTES);
     let mut w = solid.walk(from)?;
     let mut items = Vec::new();
     let mut p = Profile::default();
-    let (mut out, mut last, mut size) = (0u64, 0u64, 0u64);
+    let (mut out, mut last, mut size, mut scanned) = (0u64, 0u64, 0u64, 0u64);
     loop {
         match w.next(usize::MAX)? {
             Event::Entry { item, .. } => {
+                if items.len() >= MAX_SCAN_ENTRIES {
+                    bail!(
+                        "this archive contains more than {MAX_SCAN_ENTRIES} entries, which \
+                         exceeds the scan limit; extraction refused"
+                    );
+                }
+                scanned = scanned.saturating_add(512);
+                if scanned > max_bytes {
+                    bail!(
+                        "this compressed tar expands beyond the safe scan limit; extraction \
+                         refused"
+                    );
+                }
                 if item.kind == Kind::File {
                     size = item.size;
                 }
                 items.push(item);
             }
-            Event::Data(d) => out += d.len() as u64,
-            Event::FileEnd => out += size.next_multiple_of(4096) - size,
+            Event::Data(d) => {
+                let n = d.len() as u64;
+                scanned = scanned.saturating_add(n);
+                if scanned > max_bytes {
+                    bail!(
+                        "this compressed tar expands beyond the safe scan limit; extraction \
+                         refused"
+                    );
+                }
+                out = out.saturating_add(n);
+            }
+            Event::FileEnd => {
+                let pad = size.checked_next_multiple_of(4096).unwrap_or(u64::MAX) - size;
+                out = out.saturating_add(pad);
+            }
             Event::Point => {
                 let consumed = w
                     .point_byte()
@@ -767,5 +816,142 @@ mod named_tests {
         ] {
             assert!(!named_bzip2(no), "{no}");
         }
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    use super::*;
+
+    struct ManyEntries {
+        profile: Profile,
+        count: usize,
+    }
+
+    struct ManyWalker {
+        left: usize,
+        idx: usize,
+    }
+
+    impl SolidStream for ManyEntries {
+        fn profile(&self) -> &Profile {
+            &self.profile
+        }
+
+        fn walk(&self, _from: Option<&Resume>) -> Result<Box<dyn SolidWalker>> {
+            Ok(Box::new(ManyWalker {
+                left: self.count,
+                idx: 0,
+            }))
+        }
+    }
+
+    impl SolidWalker for ManyWalker {
+        fn next(&mut self, _max: usize) -> Result<Event<'_>> {
+            if self.left == 0 {
+                return Ok(Event::End);
+            }
+            self.left -= 1;
+            let idx = self.idx;
+            self.idx += 1;
+            Ok(Event::Entry {
+                item: Item {
+                    path: PathBuf::from(format!("f{idx}")),
+                    size: 0,
+                    kind: Kind::File,
+                    mode: None,
+                    mtime: None,
+                },
+                link: None,
+                done: 0,
+            })
+        }
+
+        fn point(&self) -> Result<Resume> {
+            bail!("unused")
+        }
+
+        fn point_byte(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    struct BombStream {
+        profile: Profile,
+        chunks: usize,
+    }
+
+    struct BombWalker {
+        sent_entry: bool,
+        left: usize,
+        buf: Vec<u8>,
+    }
+
+    impl SolidStream for BombStream {
+        fn profile(&self) -> &Profile {
+            &self.profile
+        }
+
+        fn walk(&self, _from: Option<&Resume>) -> Result<Box<dyn SolidWalker>> {
+            Ok(Box::new(BombWalker {
+                sent_entry: false,
+                left: self.chunks,
+                buf: vec![0u8; 1024 * 1024],
+            }))
+        }
+    }
+
+    impl SolidWalker for BombWalker {
+        fn next(&mut self, _max: usize) -> Result<Event<'_>> {
+            if !self.sent_entry {
+                self.sent_entry = true;
+                return Ok(Event::Entry {
+                    item: Item {
+                        path: PathBuf::from("bomb.bin"),
+                        size: (self.left as u64) * (self.buf.len() as u64),
+                        kind: Kind::File,
+                        mode: None,
+                        mtime: None,
+                    },
+                    link: None,
+                    done: 0,
+                });
+            }
+            if self.left == 0 {
+                return Ok(Event::End);
+            }
+            self.left -= 1;
+            Ok(Event::Data(&self.buf))
+        }
+
+        fn point(&self) -> Result<Resume> {
+            bail!("unused")
+        }
+
+        fn point_byte(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    #[test]
+    fn scan_refuses_archives_exceeding_entry_limit() {
+        let stream = ManyEntries {
+            profile: Profile::default(),
+            count: MAX_SCAN_ENTRIES + 1,
+        };
+        let err = scan(&stream, None, 1024).err().unwrap();
+        assert!(format!("{err:#}").contains("scan limit"), "{err:#}");
+    }
+
+    #[test]
+    fn scan_refuses_streams_exceeding_decompressed_byte_limit() {
+        // 513 MiB of decompressed data from a 1 KiB compressed stream exceeds
+        // both `MAX_SCAN_BASE_BYTES` (512 MiB) and `1024 * MAX_SCAN_RATIO`.
+        let stream = BombStream {
+            profile: Profile::default(),
+            chunks: 513,
+        };
+        let err = scan(&stream, None, 1024).err().unwrap();
+        assert!(format!("{err:#}").contains("safe scan limit"), "{err:#}");
     }
 }

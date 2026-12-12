@@ -480,3 +480,51 @@ fn a_split_set_extracts_from_any_volume() {
         assert!(!volume.exists(), "{} remains", volume.display());
     }
 }
+
+#[test]
+fn check_json_rejects_overflowing_resume_block() {
+    let tmp = TempDir::new().unwrap();
+    let archive = copy_fixture(tmp.path(), "zst-two.tar.zst");
+    let len = fs::metadata(&archive).unwrap().len();
+    let out = tmp.path().join("out");
+    let tail_path = PathBuf::from(format!("{}.hatchzip-tail", archive.display()));
+    let journal_path = PathBuf::from(format!("{}.hatchzip", archive.display()));
+    fs::write(&tail_path, b"").unwrap();
+    let journal = serde_json::json!({
+        "version": 3,
+        "format": "tar.zst",
+        "parts": [[archive.to_string_lossy(), len]],
+        "tail_start": len,
+        "tail_crc": 0,
+        "output": out.to_string_lossy(),
+        "total_size": 0,
+        "committed_len": len,
+        "links": [],
+        "resume": {
+            "unit": 0,
+            "written": 0,
+            "bit": 0,
+            "crc": 0,
+            "stream": {
+                "kind": "zstd",
+                "member_start": false,
+                "member_crc": 0,
+                "member_len": 0,
+                "window": "",
+                "block": u64::MAX,
+                "tar_pos": 0,
+                "at": "boundary"
+            }
+        }
+    });
+    fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+    let run = hatchzip(&["check", "--json", &archive.to_string_lossy()], &[]);
+    assert!(!run.status.success());
+    assert_ne!(
+        run.status.code(),
+        Some(101),
+        "must not panic: {}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}

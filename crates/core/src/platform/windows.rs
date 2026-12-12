@@ -213,9 +213,18 @@ pub fn apply_mode(_file: &File, _mode: Option<u32>) -> io::Result<()> {
 }
 
 /// Windows symlinks need admin rights or developer mode, so the target is
-/// stored in a small text file instead, the way Git does it.
+/// stored in a small text file instead, the way Git does it. Unlink any
+/// existing entry first and create with `FILE_FLAG_OPEN_REPARSE_POINT` so a
+/// pre-existing symlink or reparse point is never followed.
 pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
-    fs::write(link, target.to_string_lossy().as_bytes())
+    use std::io::Write;
+    match fs::symlink_metadata(link) {
+        Ok(_) => fs::remove_file(link)?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = create_new_no_follow(link)?;
+    file.write_all(target.to_string_lossy().as_bytes())
 }
 
 const ERROR_INVALID_FUNCTION: i32 = 1;
@@ -555,5 +564,33 @@ mod tests {
             after >= before + (16 << 20),
             "free space stayed at {before} (now {after}) until the handle closed"
         );
+    }
+
+    #[test]
+    fn create_symlink_replaces_without_following_reparse_points() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-win-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let link = dir.join("entry");
+        super::create_symlink(&link, std::path::Path::new("target-a")).unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "target-a");
+
+        // Replacing an existing plain file writes the new target bytes.
+        super::create_symlink(&link, std::path::Path::new("target-b")).unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "target-b");
+
+        // Replacing an existing file symlink must unlink it rather than
+        // overwriting the canary file it points to.
+        let canary = dir.join("canary.txt");
+        fs::write(&canary, "untouched").unwrap();
+        let sym = dir.join("sym");
+        if std::os::windows::fs::symlink_file(&canary, &sym).is_ok() {
+            super::create_symlink(&sym, std::path::Path::new("target-c")).unwrap();
+            assert_eq!(fs::read_to_string(&canary).unwrap(), "untouched");
+            assert_eq!(fs::read_to_string(&sym).unwrap(), "target-c");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
