@@ -303,10 +303,11 @@ fn check_same_selection(journal: &Journal, given: &[PathBuf]) -> Result<()> {
              choosing entries, or run restore first. Nothing was modified"
         );
     };
+    let index = crate::engine::SelectionIndex::from_paths(recorded);
     for g in given {
         let p = crate::engine::selection_path(g)?;
         // A path inside a recorded folder is part of the selection too.
-        if !crate::engine::picks(recorded, &p) {
+        if !index.picks(&p) {
             bail!(
                 "this archive is partially extracted with other entries selected, and '{}' is \
                  not one of them. Resume it without choosing entries to finish those, or run \

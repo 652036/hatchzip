@@ -32,13 +32,12 @@
 
 mod crypt;
 
+use std::cell::UnsafeCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{c_int, c_uint};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::path::Path;
-use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -205,6 +204,7 @@ struct File {
     /// Where its data lies in each volume, in order.
     pieces: Vec<(u64, u64)>,
     name: String,
+    normalized: Option<PathBuf>,
     rar5: bool,
     dir: bool,
     size: u64,
@@ -221,16 +221,8 @@ struct File {
 }
 
 impl File {
-    /// The name as it is extracted. RAR 5 separates folders with `/` only,
-    /// so a `\` is part of a name, which Windows can't hold; WinRAR writes
-    /// it as `_` there, and so does HatchZip everywhere, so the output is
-    /// the same on every system. RAR 4 names use `\`.
-    fn path_name(&self) -> String {
-        clean_name(&self.name, self.rar5)
-    }
-
     fn item(&self) -> Result<Item> {
-        let path = safe_path(&self.path_name()).ok_or_else(|| {
+        let path = self.normalized.clone().ok_or_else(|| {
             anyhow!(
                 "'{}' would be written outside the destination folder; extraction refused",
                 self.name
@@ -250,8 +242,7 @@ impl File {
         // UnRAR reports names with the separator of the system it runs on,
         // `\` on Windows; the headers always use `/` in RAR 5.
         let unrar = unrar.replace(std::path::MAIN_SEPARATOR, "/");
-        let ours = safe_path(&self.path_name());
-        ours.is_some() && ours == safe_path(&clean_name(&unrar, self.rar5))
+        self.normalized.is_some() && self.normalized == safe_path(&clean_name(&unrar, self.rar5))
     }
 
     /// Whether UnRAR's header for this file, the first piece of it, agrees
@@ -287,6 +278,8 @@ struct Rar {
     storage: Arc<Storage>,
     password: Option<String>,
     files: Vec<File>,
+    /// Index in `files` of the first file starting in each volume.
+    volume_first: Vec<Option<usize>>,
     solid: bool,
     rar4: bool,
 }
@@ -308,6 +301,7 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
                     storage: storage.clone(),
                     password: password.map(str::to_string),
                     files: Vec::new(),
+                    volume_first: Vec::new(),
                     solid: false,
                     rar4: false,
                 }),
@@ -381,12 +375,22 @@ pub fn open(storage: &Arc<Storage>, resuming: bool, password: Option<&str>) -> R
         }
     }
 
+    let mut volume_first = vec![None; storage.parts().len()];
+    for (i, f) in files.iter().enumerate() {
+        if let Some(slot) = volume_first.get_mut(f.first)
+            && slot.is_none()
+        {
+            *slot = Some(i);
+        }
+    }
+
     Ok(Opened {
         name: NAME,
         format: Box::new(Rar {
             storage: storage.clone(),
             password: password.map(str::to_string),
             files,
+            volume_first,
             solid,
             rar4: parsed.rar4,
         }),
@@ -451,12 +455,14 @@ fn files(headers: &[Header], resuming: bool) -> Result<Vec<File>> {
         if open.is_some() {
             bail!("the volumes do not line up before '{}'", h.name);
         }
+        let normalized = safe_path(&clean_name(&h.name, h.rar5));
         files.push(File {
             first: h.volume,
             last: h.volume,
             start: h.start,
             pieces: vec![(h.data, h.packed)],
             name: h.name.clone(),
+            normalized,
             rar5: h.rar5,
             dir: h.dir,
             size: h.size,
@@ -1503,9 +1509,10 @@ impl RarWorker<'_> {
                 (0, 0)
             } else {
                 let next = fmt
-                    .files
-                    .iter()
-                    .position(|g| g.first == f.first)
+                    .volume_first
+                    .get(f.first)
+                    .copied()
+                    .flatten()
                     .unwrap_or(index);
                 (f.first, next)
             };
@@ -1518,86 +1525,9 @@ impl RarWorker<'_> {
             )?);
         }
         let session = self.session.as_mut().expect("opened above");
-        let (tx, rx) = sync_channel::<Msg>(4);
-        thread::scope(|s| {
-            let decoder = s.spawn(move || session.decode(index, &fmt.files, fmt.rar4, tx));
-            let mut data = Chunks {
-                rx,
-                buf: Vec::new(),
-                at: 0,
-                done: false,
-                failed: false,
-            };
-            // The sink may stop short of the end of the data; the rest is
-            // read so the decoder finishes and checks its checksum.
-            let sunk = sink.item(item, &mut data).and_then(|()| {
-                io::copy(&mut data, &mut io::sink())?;
-                Ok(())
-            });
-            let decoder_failed = data.failed;
-            // Dropping the receiver makes the callback ask UnRAR to stop.
-            drop(data);
-            let decoded = decoder
-                .join()
-                .map_err(|_| anyhow!("the RAR decoder crashed"))?;
-            match (sunk, decoded) {
-                (Ok(()), r) => r,
-                // The sink failed on what the decoder reported; the
-                // decoder's error says more, such as a wrong password.
-                (Err(_), Err(e)) if decoder_failed => Err(e),
-                (Err(e), _) => Err(e),
-            }
+        sink.item_push(item, &mut |on_chunk| {
+            session.decode_push(index, &fmt.files, fmt.rar4, on_chunk)
         })
-    }
-}
-
-/// What the decoder thread says about one file: its data, then the end.
-enum Msg {
-    Data(Vec<u8>),
-    End(std::result::Result<(), String>),
-}
-
-/// The data of one file as the decoder thread sends it.
-struct Chunks {
-    rx: Receiver<Msg>,
-    buf: Vec<u8>,
-    at: usize,
-    done: bool,
-    /// The decoder reported an error.
-    failed: bool,
-}
-
-impl Read for Chunks {
-    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
-        while self.at == self.buf.len() {
-            if self.done {
-                return Ok(0);
-            }
-            match self.rx.recv() {
-                Ok(Msg::Data(d)) => {
-                    self.buf = d;
-                    self.at = 0;
-                }
-                Ok(Msg::End(Ok(()))) => {
-                    self.done = true;
-                    return Ok(0);
-                }
-                Ok(Msg::End(Err(e))) => {
-                    self.done = true;
-                    self.failed = true;
-                    return Err(io::Error::other(e));
-                }
-                Err(_) => {
-                    self.done = true;
-                    self.failed = true;
-                    return Err(io::Error::other("the RAR decoder stopped early"));
-                }
-            }
-        }
-        let n = out.len().min(self.buf.len() - self.at);
-        out[..n].copy_from_slice(&self.buf[self.at..self.at + n]);
-        self.at += n;
-        Ok(n)
     }
 }
 
@@ -1628,11 +1558,19 @@ impl Drop for Turn {
     }
 }
 
+type PushChunkFn = dyn FnMut(&[u8]) -> Result<()> + 'static;
+
+struct ActivePush {
+    on_chunk: *mut PushChunkFn,
+    error: Option<anyhow::Error>,
+}
+
 /// What the callback needs, at an address that stays put for as long as the
 /// archive is open.
 struct Shared {
-    /// Where file data goes while a file is decoded.
-    data: Mutex<Option<SyncSender<Msg>>>,
+    /// Active push callback while `RARProcessFileW(RAR_TEST)` runs on the
+    /// worker thread. Always `None` outside [`Session::decode_push`].
+    active: UnsafeCell<Option<ActivePush>>,
     password: Option<Vec<native::WCHAR>>,
 }
 
@@ -1650,7 +1588,8 @@ struct Session {
 }
 
 // SAFETY: the handle is only used by one thread at a time, through `&mut`,
-// and UnRAR ties no state to the thread that opened it.
+// `shared.active` is always `None` outside `decode_push`, and UnRAR ties no
+// state to the thread that opened it.
 unsafe impl Send for Session {}
 
 impl Drop for Session {
@@ -1664,7 +1603,7 @@ impl Session {
         let turn = Turn::take();
         let name = platform::RarName::new(path).context("the volume's name")?;
         let shared = Box::new(Shared {
-            data: Mutex::new(None),
+            active: UnsafeCell::new(None),
             password: password.map(wide),
         });
         let mut open = name.open_data(mode);
@@ -1759,32 +1698,67 @@ impl Session {
         }
     }
 
-    /// Decodes `files[index]` and sends its data, then the outcome.
-    fn decode(
+    /// Decodes `files[index]` synchronously on this thread, pushing each
+    /// `UCM_PROCESSDATA` slice directly into `on_chunk`.
+    fn decode_push(
         &mut self,
         index: usize,
         files: &[File],
         rar4: bool,
-        tx: SyncSender<Msg>,
+        on_chunk: &mut dyn FnMut(&[u8]) -> Result<()>,
     ) -> Result<()> {
-        let result = self.seek(index, files).and_then(|()| {
-            *self.shared.data.lock().unwrap_or_else(|e| e.into_inner()) = Some(tx.clone());
-            let status = self.process(native::RAR_TEST);
-            *self.shared.data.lock().unwrap_or_else(|e| e.into_inner()) = None;
-            self.next += 1;
-            match status {
-                native::ERAR_SUCCESS => Ok(()),
-                // RAR 4 has no password check value: a wrong password shows
-                // as data that fails its checksum.
-                native::ERAR_BAD_DATA if rar4 && files[index].encrypted => {
-                    Err(WrongPassword.into())
-                }
-                s => Err(failure(s, files[index].encrypted)),
+        self.seek(index, files)
+            .with_context(|| format!("decoding '{}'", files[index].name))?;
+
+        struct ActiveGuard<'a>(&'a Shared);
+        impl Drop for ActiveGuard<'_> {
+            fn drop(&mut self) {
+                // SAFETY: `decode_push` owns `&mut Session`, so no other
+                // thread accesses `shared.active`.
+                unsafe { *self.0.active.get() = None };
             }
-        });
-        let said = result.as_ref().map(|_| ()).map_err(|e| format!("{e:#}"));
-        // If the reader is gone it stopped on its own error, which it reports.
-        let _ = tx.send(Msg::End(said));
+        }
+
+        // SAFETY: `ActiveGuard` clears `shared.active` before `decode_push`
+        // returns, so the erased callback pointer never outlives `on_chunk`.
+        let erased: *mut PushChunkFn = unsafe {
+            std::mem::transmute::<*mut dyn FnMut(&[u8]) -> Result<()>, *mut PushChunkFn>(
+                on_chunk as *mut dyn FnMut(&[u8]) -> Result<()>,
+            )
+        };
+        unsafe {
+            *self.shared.active.get() = Some(ActivePush {
+                on_chunk: erased,
+                error: None,
+            });
+        }
+        let guard = ActiveGuard(&self.shared);
+        let status = unsafe {
+            native::RARProcessFileW(
+                self.handle,
+                native::RAR_TEST,
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        let sink_err = unsafe {
+            (*self.shared.active.get())
+                .as_mut()
+                .and_then(|a| a.error.take())
+        };
+        drop(guard);
+        self.next += 1;
+
+        if let Some(err) = sink_err {
+            return Err(err);
+        }
+        let result = match status {
+            native::ERAR_SUCCESS => Ok(()),
+            // RAR 4 has no password check value: a wrong password shows
+            // as data that fails its checksum.
+            native::ERAR_BAD_DATA if rar4 && files[index].encrypted => Err(WrongPassword.into()),
+            s => Err(failure(s, files[index].encrypted)),
+        };
         result.with_context(|| format!("decoding '{}'", files[index].name))
     }
 }
@@ -1795,59 +1769,81 @@ extern "C" fn callback(
     p1: native::LPARAM,
     p2: native::LPARAM,
 ) -> c_int {
-    // SAFETY: `user` is the address of the `Shared` its session keeps alive
-    // for as long as the archive is open.
-    let shared = unsafe { &*(user as *const Shared) };
-    match msg {
-        native::UCM_PROCESSDATA => {
-            let sender = shared.data.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(tx) = sender.as_ref() else {
-                return 1;
-            };
-            // A slice may not be made from a null pointer, even an empty one,
-            // and an empty chunk carries nothing to pass on.
-            if p1 == 0 || p2 <= 0 {
-                return 1;
-            }
-            // SAFETY: UnRAR passes its own output buffer and the number of
-            // bytes in it, valid until this callback returns.
-            let data = unsafe { std::slice::from_raw_parts(p1 as *const u8, p2 as usize) };
-            match tx.send(Msg::Data(data.to_vec())) {
-                Ok(()) => 1,
-                // The reader is gone: stop.
-                Err(_) => -1,
-            }
-        }
-        // A volume that is there is reported; one that isn't is a failure.
-        native::UCM_CHANGEVOLUME | native::UCM_CHANGEVOLUMEW => {
-            if p2 == native::RAR_VOL_NOTIFY {
-                1
-            } else {
-                -1
-            }
-        }
-        // Wide only: UnRAR asks for that first, and it carries any
-        // character on every system.
-        native::UCM_NEEDPASSWORDW => match &shared.password {
-            Some(pw) => {
-                let room = usize::try_from(p2).unwrap_or(0);
-                if room == 0 {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        // SAFETY: `user` is the address of the `Shared` its session keeps alive
+        // for as long as the archive is open.
+        let shared = unsafe { &*(user as *const Shared) };
+        match msg {
+            native::UCM_PROCESSDATA => {
+                // SAFETY: `UCM_PROCESSDATA` runs synchronously on the worker
+                // thread inside `Session::decode_push`.
+                let active = unsafe { &mut *shared.active.get() };
+                let Some(active) = active.as_mut() else {
+                    return 1;
+                };
+                if active.error.is_some() {
                     return -1;
                 }
-                let n = pw.len().min(room - 1);
-                let dst = p1 as *mut native::WCHAR;
-                unsafe {
-                    std::ptr::copy_nonoverlapping(pw.as_ptr(), dst, n);
-                    *dst.add(n) = 0;
+                // A slice may not be made from a null pointer, even an empty one,
+                // and an empty chunk carries nothing to pass on.
+                if p1 == 0 || p2 <= 0 {
+                    return 1;
                 }
-                1
+                // SAFETY: UnRAR passes its own output buffer and the number of
+                // bytes in it, valid until this callback returns.
+                let data = unsafe { std::slice::from_raw_parts(p1 as *const u8, p2 as usize) };
+                // SAFETY: `ActiveGuard` keeps `on_chunk` valid for the duration
+                // of `RARProcessFileW`.
+                match unsafe { (&mut *active.on_chunk)(data) } {
+                    Ok(()) => 1,
+                    Err(e) => {
+                        active.error = Some(e);
+                        -1
+                    }
+                }
             }
-            None => -1,
-        },
-        native::UCM_NEEDPASSWORD => -1,
-        // Includes UCM_LARGEDICT: such files are refused when the archive
-        // is opened, and a 0 here refuses any other.
-        _ => 0,
+            // A volume that is there is reported; one that isn't is a failure.
+            native::UCM_CHANGEVOLUME | native::UCM_CHANGEVOLUMEW => {
+                if p2 == native::RAR_VOL_NOTIFY { 1 } else { -1 }
+            }
+            // Wide only: UnRAR asks for that first, and it carries any
+            // character on every system.
+            native::UCM_NEEDPASSWORDW => match &shared.password {
+                Some(pw) => {
+                    let room = usize::try_from(p2).unwrap_or(0);
+                    if room == 0 {
+                        return -1;
+                    }
+                    let n = pw.len().min(room - 1);
+                    let dst = p1 as *mut native::WCHAR;
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(pw.as_ptr(), dst, n);
+                        *dst.add(n) = 0;
+                    }
+                    1
+                }
+                None => -1,
+            },
+            native::UCM_NEEDPASSWORD => -1,
+            // Includes UCM_LARGEDICT: such files are refused when the archive
+            // is opened, and a 0 here refuses any other.
+            _ => 0,
+        }
+    }));
+    match result {
+        Ok(code) => code,
+        Err(_) => {
+            if user != 0 {
+                // SAFETY: `user` points to `Shared` for the lifetime of the session.
+                let shared = unsafe { &*(user as *const Shared) };
+                if let Some(active) = unsafe { (&mut *shared.active.get()).as_mut() } {
+                    active
+                        .error
+                        .get_or_insert_with(|| anyhow!("the RAR decoder panicked"));
+                }
+            }
+            -1
+        }
     }
 }
 

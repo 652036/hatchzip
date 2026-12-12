@@ -52,9 +52,10 @@ use crate::archive::{
 use crate::journal::{Journal, Link, Paths, Resume, TarAt};
 use crate::{folders, fsutil, platform, replace};
 
-/// Larger batches extract in parallel better, smaller ones redo less work
-/// after a crash and keep the archive shrinking in fine steps.
-const BATCH_MAX_UNITS: usize = 512;
+/// Larger batches extract in parallel better and amortize per-batch flushes;
+/// smaller ones redo less work after a crash and keep the archive shrinking in
+/// fine steps.
+const BATCH_MAX_UNITS: usize = 16_384;
 const BATCH_MAX_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 const BUF_SIZE: usize = 1024 * 1024;
 const MAX_SYMLINK: u64 = 64 * 1024;
@@ -132,9 +133,31 @@ struct Only {
     /// As the journal records them: every path chosen, and the targets of
     /// the hard links among them.
     paths: Vec<PathBuf>,
+    /// Hash-indexed view of `paths` for O(depth) membership checks.
+    index: SelectionIndex,
     /// The unit as the archive has it, for each unit that also holds entries
     /// left out: a solid block decodes only whole, in order.
     whole: HashMap<u64, Unit>,
+}
+
+/// Hash-indexed selection paths for O(depth) prefix matching.
+pub(crate) struct SelectionIndex {
+    paths: HashSet<PathBuf>,
+}
+
+impl SelectionIndex {
+    pub(crate) fn from_paths(paths: &[PathBuf]) -> Self {
+        Self {
+            paths: paths.iter().cloned().collect(),
+        }
+    }
+
+    /// Whether `path` is one of the indexed paths or lies inside a folder among them.
+    pub(crate) fn picks(&self, path: &Path) -> bool {
+        path.ancestors()
+            .take_while(|a| !a.as_os_str().is_empty())
+            .any(|a| self.paths.contains(a))
+    }
 }
 
 /// Whether `path` is one of `only` or lies inside a folder among them.
@@ -522,16 +545,28 @@ impl Job {
         if given.is_empty() {
             bail!("no entries were selected. Nothing was modified");
         }
-        let mut paths: Vec<PathBuf> = Vec::new();
+        let mut paths: Vec<PathBuf> = Vec::with_capacity(given.len());
+        let mut seen: HashSet<PathBuf> = HashSet::with_capacity(given.len());
         for g in given {
             let p = selection_path(g)?;
-            if !paths.contains(&p) {
+            if seen.insert(p.clone()) {
                 paths.push(p);
             }
         }
+        let mut matched: HashSet<&Path> = HashSet::with_capacity(paths.len());
         let items = || self.units.iter().flat_map(|u| &u.items);
+        for item in items() {
+            for ancestor in item.path.ancestors() {
+                if ancestor.as_os_str().is_empty() {
+                    break;
+                }
+                if let Some(p) = seen.get(ancestor) {
+                    matched.insert(p.as_path());
+                }
+            }
+        }
         for p in &paths {
-            if !items().any(|i| i.path.starts_with(p)) {
+            if !matched.contains(p.as_path()) {
                 bail!(
                     "'{}' is not in the archive. Run `hatchzip list` on it to see its paths, and \
                      give one as listed. Nothing was modified",
@@ -539,44 +574,58 @@ impl Job {
                 );
             }
         }
+        let mut index = SelectionIndex { paths: seen };
         let targets: Vec<PathBuf> = items()
-            .filter(|i| picks(&paths, &i.path))
+            .filter(|i| index.picks(&i.path))
             .filter_map(|i| match &i.kind {
-                Kind::HardLink(t) if !picks(&paths, t) => Some(t.clone()),
+                Kind::HardLink(t) if !index.picks(t) => Some(t.clone()),
                 _ => None,
             })
             .collect();
         for t in targets {
-            if !paths.contains(&t) {
+            if index.paths.insert(t.clone()) {
                 paths.push(t);
             }
         }
-        self.restrict(paths);
+        self.restrict_with_index(paths, index);
         Ok(())
     }
 
     /// Drops every unit with nothing in `paths`, and every item outside it
     /// from the units left, keeping the whole of a unit that loses some.
     fn restrict(&mut self, paths: Vec<PathBuf>) {
+        let index = SelectionIndex::from_paths(&paths);
+        self.restrict_with_index(paths, index);
+    }
+
+    fn restrict_with_index(&mut self, paths: Vec<PathBuf>, index: SelectionIndex) {
         let mut whole = HashMap::new();
         self.units.retain_mut(|u| {
-            let picked = u.items.iter().filter(|i| picks(&paths, &i.path)).count();
+            let picked = u.items.iter().filter(|i| index.picks(&i.path)).count();
             if picked == 0 {
                 return false;
             }
             if picked < u.items.len() {
                 whole.insert(u.start, u.clone());
-                u.items.retain(|i| picks(&paths, &i.path));
+                u.items.retain(|i| index.picks(&i.path));
             }
             true
         });
-        self.only = Some(Only { paths, whole });
+        self.only = Some(Only {
+            paths,
+            index,
+            whole,
+        });
     }
 
     /// The entries this job is limited to, if it is: what the journal
     /// records.
     pub fn selection(&self) -> Option<&[PathBuf]> {
         self.only.as_ref().map(|o| o.paths.as_slice())
+    }
+
+    fn selection_index(&self) -> Option<&SelectionIndex> {
+        self.only.as_ref().map(|o| &o.index)
     }
 
     /// `unit` as the decoder needs it: whole, with the entries left out of
@@ -652,34 +701,30 @@ impl Job {
     fn check_layout(&self) -> Result<CaseClashes> {
         let key = |p: &Path| crate::fsutil::fold_name(&p.to_string_lossy());
         let items = || self.units.iter().flat_map(|u| &u.items);
-        // Every file is first written under its name plus the suffix. An
-        // entry named so would share that name with another entry's file,
-        // and which of the two is lost would depend on timing.
-        if let Some(item) = items().find(|i| {
-            i.path
-                .iter()
-                .any(|c| c.to_string_lossy().to_lowercase().ends_with(PART_SUFFIX))
-        }) {
-            bail!(
-                "'{}' uses a name ending in {PART_SUFFIX}, which HatchZip gives a file while it \
-                 writes it, so extraction is refused. Extract this archive with another program. \
-                 Nothing was modified",
-                item.path.display()
-            );
+        // Every file is first written under its name plus PART_SUFFIX, and
+        // progress files use PROGRESS_SUFFIXES. Check both in one pass while
+        // keeping PART_SUFFIX error precedence over PROGRESS_SUFFIXES.
+        let mut progress_match: Option<(&Item, &str)> = None;
+        for item in items() {
+            for c in item.path.iter() {
+                if ends_with_ignore_ascii_case(c, PART_SUFFIX) {
+                    bail!(
+                        "'{}' uses a name ending in {PART_SUFFIX}, which HatchZip gives a file while it \
+                         writes it, so extraction is refused. Extract this archive with another program. \
+                         Nothing was modified",
+                        item.path.display()
+                    );
+                }
+                if progress_match.is_none()
+                    && let Some(suffix) = PROGRESS_SUFFIXES
+                        .into_iter()
+                        .find(|s| ends_with_ignore_ascii_case(c, s))
+                {
+                    progress_match = Some((item, suffix));
+                }
+            }
         }
-        // HatchZip keeps an extraction's progress in files named after the
-        // archive, and resumes from whatever it finds there. An archive that
-        // brought its own would have them trusted for an archive next to
-        // them, the person's or one it also holds.
-        if let Some((item, suffix)) = items().find_map(|i| {
-            i.path.iter().find_map(|c| {
-                let name = c.to_string_lossy().to_lowercase();
-                PROGRESS_SUFFIXES
-                    .into_iter()
-                    .find(|s| name.ends_with(*s))
-                    .map(|s| (i, s))
-            })
-        }) {
+        if let Some((item, suffix)) = progress_match {
             bail!(
                 "'{}' uses a name ending in {suffix}, which HatchZip gives the progress files of \
                  an extraction, so extraction is refused. Extract this archive with another \
@@ -690,9 +735,25 @@ impl Job {
         // Every folder the extraction creates, with the first entry inside
         // that needs it, or `None` if it has an entry of its own.
         let mut folders: HashMap<&Path, Option<&Path>> = HashMap::new();
+        let mut non_dir_count = 0usize;
+        let mut file_count = 0usize;
+        let mut has_hard_links = false;
         for item in items() {
-            if item.kind == Kind::Dir {
-                folders.insert(&item.path, None);
+            match item.kind {
+                Kind::Dir => {
+                    folders.insert(&item.path, None);
+                }
+                Kind::File => {
+                    non_dir_count += 1;
+                    file_count += 1;
+                }
+                Kind::Symlink => {
+                    non_dir_count += 1;
+                }
+                Kind::HardLink(_) => {
+                    non_dir_count += 1;
+                    has_hard_links = true;
+                }
             }
             for parent in item.path.ancestors().skip(1) {
                 if parent.as_os_str().is_empty() {
@@ -701,10 +762,15 @@ impl Job {
                 folders.entry(parent).or_insert(Some(&item.path));
             }
         }
-        let files: HashSet<&Path> = items()
-            .filter(|i| i.kind == Kind::File)
-            .map(|i| i.path.as_path())
-            .collect();
+        let files: Option<HashSet<&Path>> = has_hard_links.then(|| {
+            let mut set = HashSet::with_capacity(file_count);
+            for item in items() {
+                if item.kind == Kind::File {
+                    set.insert(item.path.as_path());
+                }
+            }
+            set
+        });
         for item in items() {
             let what = match &item.kind {
                 Kind::Dir => continue,
@@ -726,7 +792,9 @@ impl Job {
                 None => {}
             }
             if let Kind::HardLink(target) = &item.kind
-                && !files.contains(target.as_path())
+                && !files
+                    .as_ref()
+                    .is_some_and(|set| set.contains(target.as_path()))
             {
                 bail!(
                     "hard link '{}' points to '{}', which is not a file in the archive; \
@@ -736,11 +804,14 @@ impl Job {
                 );
             }
         }
-        let mut names: Vec<(String, &Path, bool)> = items()
-            .filter(|i| i.kind != Kind::Dir)
-            .map(|i| (key(&i.path), i.path.as_path(), true))
-            .chain(folders.keys().map(|f| (key(f), *f, false)))
-            .collect();
+        let mut names: Vec<(String, &Path, bool)> =
+            Vec::with_capacity(non_dir_count + folders.len());
+        names.extend(
+            items()
+                .filter(|i| i.kind != Kind::Dir)
+                .map(|i| (key(&i.path), i.path.as_path(), true)),
+        );
+        names.extend(folders.keys().map(|f| (key(f), *f, false)));
         names.sort_unstable();
         Ok(CaseClashes::of(&names))
     }
@@ -1092,6 +1163,13 @@ impl Job {
     /// Reads every unit and lets the decoders check their checksums,
     /// writing nothing.
     pub fn verify(&self, on_bytes: &(dyn Fn(u64) + Sync)) -> Result<()> {
+        if self.format.verified_on_open() {
+            let remaining = self.remaining_size();
+            if remaining > 0 {
+                on_bytes(remaining);
+            }
+            return Ok(());
+        }
         let failures = if self.format.serial() {
             self.verify_serial(on_bytes)?
         } else {
@@ -1162,6 +1240,12 @@ const PART_SUFFIX: &str = ".hatchzip-part";
 /// Added to an archive's name for its journal, saved tail and folder list,
 /// and to a split ZIP's `.zip` for its stub; see [`crate::journal::Paths`].
 const PROGRESS_SUFFIXES: [&str; 3] = [".hatchzip", ".hatchzip-tail", ".hatchzip-folders"];
+
+fn ends_with_ignore_ascii_case(component: &std::ffi::OsStr, suffix: &str) -> bool {
+    let bytes = component.as_encoded_bytes();
+    let suffix = suffix.as_bytes();
+    bytes.len() >= suffix.len() && bytes[bytes.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
 
 pub(crate) fn part_path(dest: &Path) -> PathBuf {
     let mut part = dest.as_os_str().to_owned();
@@ -1307,12 +1391,14 @@ impl Run<'_> {
             self.job.started = true;
         }
         let mut next = 0;
+        let pool = BufferPool::new();
         while next < self.job.units.len() {
             if self.stop.load(Ordering::Relaxed) {
                 return Ok(Outcome::Paused);
             }
             if let Some(solid) = self.job.format.solid() {
-                let walk = solid.walk(self.job.resumed(next))?;
+                let threads = threads_per_unit(1) as usize;
+                let walk = solid.walk_with_threads(self.job.resumed(next), threads)?;
                 let what = describe(std::slice::from_ref(&self.job.units[next]));
                 let Some(links) = self
                     .stream_solid(next, walk, reclaims, &out)
@@ -1341,7 +1427,7 @@ impl Run<'_> {
             let what = describe(batch);
 
             let Some(links) = self
-                .extract_batch(batch, &out)
+                .extract_batch(batch, &out, &pool)
                 .map_err(|e| out_of_space(e, &what))?
             else {
                 return Ok(Outcome::Paused);
@@ -1659,6 +1745,7 @@ impl Run<'_> {
         let mut open: Option<OpenFile> = None;
         let mut links = Vec::new();
         let mut dirs = HashSet::new();
+        let mut created_dirs = HashSet::new();
         self.ensure_room(out, "the archive", left, punching)?;
 
         loop {
@@ -1667,7 +1754,11 @@ impl Run<'_> {
             }
             match walk.next(BUF_SIZE)? {
                 Event::Entry { item, link, done } => {
-                    if self.job.selection().is_some_and(|o| !picks(o, &item.path)) {
+                    if self
+                        .job
+                        .selection_index()
+                        .is_some_and(|o| !o.picks(&item.path))
+                    {
                         skipping = item.kind == Kind::File;
                         continue;
                     }
@@ -1675,7 +1766,10 @@ impl Run<'_> {
                     let what = || format!("extracting '{}'", item.path.display());
                     match &item.kind {
                         Kind::Dir => {
-                            fs::create_dir_all(&dest).with_context(what)?;
+                            if !created_dirs.contains(&dest) {
+                                fs::create_dir_all(&dest).with_context(what)?;
+                                created_dirs.insert(dest.clone());
+                            }
                             dirs.insert(dest);
                         }
                         Kind::Symlink => {
@@ -1694,11 +1788,19 @@ impl Run<'_> {
                             hard: true,
                         }),
                         Kind::File => {
-                            if let Some(parent) = dest.parent() {
-                                fs::create_dir_all(parent).with_context(what)?;
-                            }
                             let part = part_path(&dest);
-                            let file = open_part(&dest, &part, done).with_context(what)?;
+                            let file = if done == 0 {
+                                create_part_cached(&dest, &part, &mut created_dirs)
+                                    .with_context(what)?
+                            } else {
+                                if let Some(parent) = dest.parent()
+                                    && !created_dirs.contains(parent)
+                                {
+                                    fs::create_dir_all(parent).with_context(what)?;
+                                    created_dirs.insert(parent.to_path_buf());
+                                }
+                                open_part(&dest, &part, done).with_context(what)?
+                            };
                             open = Some(OpenFile {
                                 item,
                                 dest,
@@ -1912,8 +2014,22 @@ impl Run<'_> {
                 human(first - avail),
             );
         }
-        let budget = avail.min(BATCH_MAX_BYTES.max(first));
-        let max_units = test_knob("HATCHZIP_BATCH_ENTRIES").map_or(BATCH_MAX_UNITS, |n| n as usize);
+        let batch_knob = test_knob("HATCHZIP_BATCH_ENTRIES");
+        let serial = self.job.format.serial();
+        // Serial decoders (UnRAR) walk from the volume start per batch, so
+        // lifting the entry cap avoids quadratic header rescans. When keeping
+        // the archive nothing is truncated between batches, so one forward
+        // pass covers all remaining entries that fit.
+        let budget = if serial && self.journal.keep && batch_knob.is_none() {
+            avail
+        } else {
+            avail.min(BATCH_MAX_BYTES.max(first))
+        };
+        let max_units = match batch_knob {
+            Some(n) => n as usize,
+            None if serial => usize::MAX,
+            None => BATCH_MAX_UNITS,
+        };
         let mut used = 0u64;
         let mut end = start;
         while end < units.len() && end - start < max_units {
@@ -1932,16 +2048,22 @@ impl Run<'_> {
 
     /// Returns `None` if a stop request interrupted the batch. Nothing in the
     /// archive has been touched at that point, so the batch simply reruns.
-    fn extract_batch(&self, batch: &[Unit], out: &Path) -> Result<Option<Vec<Link>>> {
+    fn extract_batch(
+        &self,
+        batch: &[Unit],
+        out: &Path,
+        pool: &BufferPool,
+    ) -> Result<Option<Vec<Link>>> {
         let on_bytes = &*self.progress.on_bytes;
         if self.job.format.serial() {
             let mut sink = DiskSink {
                 out,
                 stop: self.stop,
                 on_bytes,
-                buf: vec![0; BUF_SIZE],
+                buf: PooledBuf::new(pool),
                 links: Vec::new(),
-                only: self.job.selection(),
+                only: self.job.selection_index(),
+                created_dirs: HashSet::new(),
             };
             let mut worker = self
                 .job
@@ -1967,9 +2089,10 @@ impl Run<'_> {
                         out,
                         stop: self.stop,
                         on_bytes,
-                        buf: vec![0; BUF_SIZE],
+                        buf: PooledBuf::new(pool),
                         links: Vec::new(),
-                        only: self.job.selection(),
+                        only: self.job.selection_index(),
+                        created_dirs: HashSet::new(),
                     };
                     (self.job.format.worker(threads), sink)
                 },
@@ -2259,24 +2382,128 @@ pub(crate) fn link_on_the_way(out: &Path, rel: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
+/// Reuses `BUF_SIZE` scratch buffers across batches without keeping format
+/// workers or archive handles alive between batches.
+struct BufferPool {
+    buffers: std::sync::Mutex<Vec<Vec<u8>>>,
+}
+
+impl BufferPool {
+    fn new() -> Self {
+        Self {
+            buffers: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    fn take(&self) -> Vec<u8> {
+        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        pool.pop().unwrap_or_else(|| vec![0; BUF_SIZE])
+    }
+
+    fn give(&self, mut buf: Vec<u8>) {
+        if buf.len() != BUF_SIZE {
+            buf.resize(BUF_SIZE, 0);
+        }
+        let mut pool = self.buffers.lock().unwrap_or_else(|e| e.into_inner());
+        pool.push(buf);
+    }
+}
+
+struct PooledBuf<'a> {
+    buf: Vec<u8>,
+    pool: &'a BufferPool,
+}
+
+impl<'a> PooledBuf<'a> {
+    fn new(pool: &'a BufferPool) -> Self {
+        Self {
+            buf: pool.take(),
+            pool,
+        }
+    }
+}
+
+impl Drop for PooledBuf<'_> {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        if !buf.is_empty() {
+            self.pool.give(buf);
+        }
+    }
+}
+
+/// Creates a part file while caching already-created parent directories. If a
+/// cached parent disappears externally before creation, clears the cache entry,
+/// recreates the parent, and retries once.
+fn create_part_cached(
+    dest: &Path,
+    part: &Path,
+    created_dirs: &mut HashSet<PathBuf>,
+) -> Result<File> {
+    let parent = dest.parent();
+    if let Some(p) = parent
+        && !created_dirs.contains(p)
+    {
+        fs::create_dir_all(p)?;
+        created_dirs.insert(p.to_path_buf());
+    }
+    match platform::create_new_no_follow(part) {
+        Ok(f) => Ok(f),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Some(p) = parent {
+                created_dirs.remove(p);
+                fs::create_dir_all(p)?;
+                created_dirs.insert(p.to_path_buf());
+                return create_part(part);
+            }
+            Err(anyhow::Error::new(e).context(format!("creating {}", part.display())))
+        }
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => bail!(
+            "{} already exists, and HatchZip does not replace a file it did not create. \
+             Move it, then run the extraction again",
+            part.display()
+        ),
+        Err(e) => Err(anyhow::Error::new(e).context(format!("creating {}", part.display()))),
+    }
+}
+
 struct DiskSink<'a> {
     out: &'a Path,
     stop: &'a AtomicBool,
     on_bytes: &'a (dyn Fn(u64) + Sync),
-    buf: Vec<u8>,
+    buf: PooledBuf<'a>,
     links: Vec<Link>,
     /// The selection, if only some entries are extracted.
-    only: Option<&'a [PathBuf]>,
+    only: Option<&'a SelectionIndex>,
+    created_dirs: HashSet<PathBuf>,
 }
 
 impl Sink for DiskSink<'_> {
     fn item(&mut self, item: &Item, data: &mut dyn Read) -> Result<()> {
-        if self.only.is_some_and(|o| !picks(o, &item.path)) {
+        if self.only.is_some_and(|o| !o.picks(&item.path)) {
             return self
                 .skip(data)
                 .with_context(|| format!("reading past '{}'", item.path.display()));
         }
         self.write(item, data)
+            .with_context(|| format!("extracting '{}'", item.path.display()))
+    }
+
+    fn item_push(
+        &mut self,
+        item: &Item,
+        drive: &mut dyn FnMut(&mut archive::PushChunk<'_>) -> Result<()>,
+    ) -> Result<()> {
+        if self.only.is_some_and(|o| !o.picks(&item.path)) {
+            return drive(&mut |_chunk| {
+                if self.stop.load(Ordering::Relaxed) {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+                }
+                Ok(())
+            })
+            .with_context(|| format!("reading past '{}'", item.path.display()));
+        }
+        self.write_push(item, drive)
             .with_context(|| format!("extracting '{}'", item.path.display()))
     }
 }
@@ -2289,7 +2516,7 @@ impl DiskSink<'_> {
             if self.stop.load(Ordering::Relaxed) {
                 return Err(io::Error::from(io::ErrorKind::Interrupted).into());
             }
-            if data.read(&mut self.buf)? == 0 {
+            if data.read(&mut self.buf.buf)? == 0 {
                 return Ok(());
             }
         }
@@ -2299,7 +2526,10 @@ impl DiskSink<'_> {
         let dest = self.out.join(&item.path);
         match &item.kind {
             Kind::Dir => {
-                fs::create_dir_all(&dest)?;
+                if !self.created_dirs.contains(&dest) {
+                    fs::create_dir_all(&dest)?;
+                    self.created_dirs.insert(dest);
+                }
                 return Ok(());
             }
             Kind::Symlink => {
@@ -2324,13 +2554,98 @@ impl DiskSink<'_> {
             Kind::File => {}
         }
 
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)?;
-        }
         let part = part_path(&dest);
         // Only a part file this call created is removed on failure.
-        let dst = create_part(&part)?;
+        let dst = create_part_cached(&dest, &part, &mut self.created_dirs)?;
         let result = self.copy(item, data, dst);
+        if result.is_err() {
+            let _ = fs::remove_file(&part);
+            return result;
+        }
+        fs::rename(&part, &dest)?;
+        Ok(())
+    }
+
+    fn write_push(
+        &mut self,
+        item: &Item,
+        drive: &mut dyn FnMut(&mut archive::PushChunk<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let dest = self.out.join(&item.path);
+        match &item.kind {
+            Kind::Dir => {
+                drive(&mut |_| Ok(()))?;
+                if !self.created_dirs.contains(&dest) {
+                    fs::create_dir_all(&dest)?;
+                    self.created_dirs.insert(dest);
+                }
+                return Ok(());
+            }
+            Kind::Symlink => {
+                let mut target = Vec::new();
+                drive(&mut |chunk| {
+                    let room = (MAX_SYMLINK as usize).saturating_sub(target.len());
+                    if room > 0 {
+                        target.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    }
+                    Ok(())
+                })?;
+                let target = PathBuf::from(String::from_utf8(target)?);
+                self.links.push(Link {
+                    path: item.path.clone(),
+                    target,
+                    hard: false,
+                });
+                return Ok(());
+            }
+            Kind::HardLink(target) => {
+                drive(&mut |_| Ok(()))?;
+                self.links.push(Link {
+                    path: item.path.clone(),
+                    target: target.clone(),
+                    hard: true,
+                });
+                return Ok(());
+            }
+            Kind::File => {}
+        }
+
+        let part = part_path(&dest);
+        let mut dst = create_part_cached(&dest, &part, &mut self.created_dirs)?;
+        let result = (|| -> Result<()> {
+            let mut written = 0u64;
+            let stop = self.stop;
+            let on_bytes = self.on_bytes;
+            let expected = item.size;
+            drive(&mut |chunk| {
+                if stop.load(Ordering::Relaxed) {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted).into());
+                }
+                if chunk.is_empty() {
+                    return Ok(());
+                }
+                let n = chunk.len() as u64;
+                written += n;
+                if written > expected {
+                    bail!("it is larger than the archive records");
+                }
+                dst.write_all(chunk)?;
+                on_bytes(n);
+                Ok(())
+            })?;
+            if written != item.size {
+                bail!("it is smaller than the archive records");
+            }
+            if let Some(t) = item.mtime {
+                dst.set_modified(t)?;
+            }
+            platform::apply_mode(&dst, item.mode)?;
+            if platform::SYNC_EACH_FILE {
+                dst.sync_all()?;
+            }
+            Ok(())
+        })();
+        drop(dst);
         if result.is_err() {
             let _ = fs::remove_file(&part);
             return result;
@@ -2347,7 +2662,7 @@ impl DiskSink<'_> {
             }
             // Decoders check their CRC when the stream ends, so a read error
             // here is how corruption surfaces.
-            let n = data.read(&mut self.buf)?;
+            let n = data.read(&mut self.buf.buf)?;
             if n == 0 {
                 break;
             }
@@ -2355,7 +2670,7 @@ impl DiskSink<'_> {
             if written > item.size {
                 bail!("it is larger than the archive records");
             }
-            dst.write_all(&self.buf[..n])?;
+            dst.write_all(&self.buf.buf[..n])?;
             (self.on_bytes)(n as u64);
         }
         if written != item.size {
@@ -2402,6 +2717,23 @@ impl Sink for ProbeSink {
             }
         }
     }
+
+    fn item_push(
+        &mut self,
+        _item: &Item,
+        drive: &mut dyn FnMut(&mut archive::PushChunk<'_>) -> Result<()>,
+    ) -> Result<()> {
+        drive(&mut |chunk| {
+            if chunk.is_empty() {
+                return Ok(());
+            }
+            self.left = self.left.saturating_sub(chunk.len() as u64);
+            if self.left == 0 {
+                return Err(ProbeDone.into());
+            }
+            Ok(())
+        })
+    }
 }
 
 struct VerifySink<'a> {
@@ -2422,6 +2754,29 @@ impl Sink for VerifySink<'_> {
             read += n as u64;
             (self.on_bytes)(n as u64);
         }
+        if item.kind == Kind::File && read != item.size {
+            bail!(
+                "'{}' is shorter than the archive records",
+                item.path.display()
+            );
+        }
+        Ok(())
+    }
+
+    fn item_push(
+        &mut self,
+        item: &Item,
+        drive: &mut dyn FnMut(&mut archive::PushChunk<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut read = 0u64;
+        let on_bytes = self.on_bytes;
+        drive(&mut |chunk| {
+            let n = chunk.len() as u64;
+            read += n;
+            on_bytes(n);
+            Ok(())
+        })
+        .with_context(|| format!("'{}'", item.path.display()))?;
         if item.kind == Kind::File && read != item.size {
             bail!(
                 "'{}' is shorter than the archive records",
@@ -2885,6 +3240,193 @@ mod tests {
         assert_eq!(two.size(), u64::MAX);
         assert_eq!(on_disk(&two), u64::MAX);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn check_layout_handles_mixed_case_suffixes_precedence_and_hardlinks() {
+        let (dir, storage) = storage("layout-checks");
+
+        // Mixed-case progress suffix is rejected.
+        let u = vec![unit(10, "dir/foo.HATCHZIP-TAIL", 1)];
+        let job = Job::build(storage.clone(), opened(u, 40), 64).unwrap();
+        let err = job.check_layout().err().unwrap();
+        assert!(err.to_string().contains(".hatchzip-tail"), "{err:#}");
+
+        // PART_SUFFIX takes precedence over PROGRESS_SUFFIXES when both appear.
+        let u = vec![
+            unit(10, "dir/a.HATCHZIP-TAIL", 1),
+            unit(20, "dir/b.HATCHZIP-PART", 1),
+        ];
+        let job = Job::build(storage.clone(), opened(u, 40), 64).unwrap();
+        let err = job.check_layout().err().unwrap();
+        assert!(err.to_string().contains(".hatchzip-part"), "{err:#}");
+
+        // Valid hardlink target succeeds; missing hardlink target is rejected.
+        let mut with_link = unit(10, "a.txt", 1);
+        with_link.items.push(Item {
+            path: PathBuf::from("b.txt"),
+            size: 0,
+            kind: Kind::HardLink(PathBuf::from("a.txt")),
+            mtime: None,
+            mode: None,
+        });
+        let job = Job::build(storage.clone(), opened(vec![with_link], 40), 64).unwrap();
+        assert!(job.check_layout().is_ok());
+
+        let mut bad_link = unit(10, "a.txt", 1);
+        bad_link.items.push(Item {
+            path: PathBuf::from("b.txt"),
+            size: 0,
+            kind: Kind::HardLink(PathBuf::from("missing.txt")),
+            mtime: None,
+            mode: None,
+        });
+        let job = Job::build(storage, opened(vec![bad_link], 40), 64).unwrap();
+        let err = job.check_layout().err().unwrap();
+        assert!(
+            err.to_string().contains("not a file in the archive"),
+            "{err:#}"
+        );
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn selection_index_handles_duplicates_empty_and_missing() {
+        let (dir, storage) = storage("selection-idx");
+        let units = vec![unit(10, "a.txt", 5), unit(20, "sub/b.txt", 7)];
+        let mut job = Job::build(storage, opened(units, 40), 64).unwrap();
+
+        // Empty selection is rejected.
+        let err = job.select(&[]).unwrap_err();
+        assert!(
+            err.to_string().contains("no entries were selected"),
+            "{err:#}"
+        );
+
+        // Missing path is rejected.
+        let err = job.select(&[PathBuf::from("nope.txt")]).unwrap_err();
+        assert!(err.to_string().contains("not in the archive"), "{err:#}");
+
+        // Duplicate paths are deduplicated and indexed in O(1).
+        job.select(&[
+            PathBuf::from("a.txt"),
+            PathBuf::from("a.txt"),
+            PathBuf::from("sub/b.txt"),
+        ])
+        .unwrap();
+        let idx = job.selection_index().unwrap();
+        assert!(idx.picks(Path::new("a.txt")));
+        assert!(idx.picks(Path::new("sub/b.txt")));
+        assert!(!idx.picks(Path::new("other.txt")));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn create_part_cached_recovers_when_cached_parent_disappears() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cache = HashSet::new();
+        let d1 = dir.path().join("nested/sub/a.txt");
+        let p1 = dir.path().join("nested/sub/a.part");
+        let f1 = create_part_cached(&d1, &p1, &mut cache).unwrap();
+        drop(f1);
+        assert!(cache.contains(&dir.path().join("nested/sub")));
+
+        // Externally remove the cached directory and ensure retry recreates it.
+        fs::remove_dir_all(dir.path().join("nested")).unwrap();
+        let d2 = dir.path().join("nested/sub/b.txt");
+        let p2 = dir.path().join("nested/sub/b.part");
+        let f2 = create_part_cached(&d2, &p2, &mut cache).unwrap();
+        drop(f2);
+        assert!(p2.exists());
+    }
+
+    #[test]
+    fn verified_on_open_formats_skip_storage_reads_in_verify() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Build a small tar payload once.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut b = tar::Builder::new(&mut tar_bytes);
+            let payload = b"hello verify fastpath";
+            let mut h = tar::Header::new_gnu();
+            h.set_size(payload.len() as u64);
+            h.set_mode(0o644);
+            h.set_cksum();
+            b.append_data(&mut h, "hello.txt", &payload[..]).unwrap();
+            b.finish().unwrap();
+        }
+
+        // Write .tar.gz (stored-deflate gzip frame), .tar.bz2, .tar.xz (fixture), .tar.zst, and .zip.
+        let gz_path = dir.path().join("a.tar.gz");
+        {
+            let mut gz = vec![0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 0, 255];
+            let len = tar_bytes.len() as u16;
+            gz.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+            gz.extend_from_slice(&len.to_le_bytes());
+            gz.extend_from_slice(&(!len).to_le_bytes());
+            gz.extend_from_slice(&tar_bytes);
+            gz.extend_from_slice(&crc32fast::hash(&tar_bytes).to_le_bytes());
+            gz.extend_from_slice(&(tar_bytes.len() as u32).to_le_bytes());
+            fs::write(&gz_path, gz).unwrap();
+        }
+        let bz2_path = dir.path().join("a.tar.bz2");
+        {
+            let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(1));
+            std::io::Write::write_all(&mut enc, &tar_bytes).unwrap();
+            fs::write(&bz2_path, enc.finish().unwrap()).unwrap();
+        }
+        let xz_path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../cli/tests/fixtures/tarxz/multi.tar.xz");
+        let zst_path = dir.path().join("a.tar.zst");
+        {
+            let mut enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+            enc.include_checksum(true).unwrap();
+            std::io::Write::write_all(&mut enc, &tar_bytes).unwrap();
+            fs::write(&zst_path, enc.finish().unwrap()).unwrap();
+        }
+        let zip_path = dir.path().join("a.zip");
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            zw.start_file("hello.txt", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            std::io::Write::write_all(&mut zw, b"hello zip").unwrap();
+            fs::write(&zip_path, zw.finish().unwrap().into_inner()).unwrap();
+        }
+
+        for path in [
+            gz_path.as_path(),
+            bz2_path.as_path(),
+            xz_path.as_path(),
+            zst_path.as_path(),
+        ] {
+            let job = Job::open(path, false, None, Arc::new(Reads::default())).unwrap();
+            assert!(job.format.verified_on_open(), "{}", path.display());
+            let before = job.storage.reads().done.load(Ordering::Relaxed);
+            let reported = std::sync::atomic::AtomicU64::new(0);
+            job.verify(&|n| {
+                reported.fetch_add(n, Ordering::Relaxed);
+            })
+            .unwrap();
+            let after = job.storage.reads().done.load(Ordering::Relaxed);
+            assert_eq!(
+                after,
+                before,
+                "verify should not re-read {}",
+                path.display()
+            );
+            assert_eq!(reported.load(Ordering::Relaxed), job.remaining_size());
+        }
+
+        // Plain ZIP is not verified on open, so verify must read from storage.
+        let zip_job = Job::open(&zip_path, false, None, Arc::new(Reads::default())).unwrap();
+        assert!(!zip_job.format.verified_on_open());
+        let before = zip_job.storage.reads().done.load(Ordering::Relaxed);
+        zip_job.verify(&|_| {}).unwrap();
+        let after = zip_job.storage.reads().done.load(Ordering::Relaxed);
+        assert!(after > before, "zip verify must read entry data");
     }
 }
 
