@@ -427,6 +427,15 @@ impl Job {
                 );
             }
             job.resume = Some(r.clone());
+            if let Some(item) = job.open_entry()
+                && (r.written > item.size || r.written.checked_next_multiple_of(4096).is_none())
+            {
+                bail!(
+                    "the journal of {} records a resume offset past the end of its entry. \
+                     The archive will not be modified",
+                    job.storage.primary().display()
+                );
+            }
         }
         // The last run committed a batch but stopped before truncating. Cut
         // only once everything above agrees with the journal: one that does
@@ -461,10 +470,20 @@ impl Job {
                  could destroy data before it is extracted; extraction refused"
             );
         }
-        let total = units
-            .iter()
-            .flat_map(|u| &u.items)
-            .try_fold(0u64, |sum, i| sum.checked_add(i.size));
+        let mut count = 0usize;
+        let mut total = Some(0u64);
+        for item in units.iter().flat_map(|u| &u.items) {
+            count += 1;
+            if count > archive::MAX_SCAN_ENTRIES {
+                return Err(archive::Damaged(anyhow!(
+                    "this archive contains more than {} entries, which exceeds the supported \
+                     limit. Nothing was modified",
+                    archive::MAX_SCAN_ENTRIES
+                ))
+                .into());
+            }
+            total = total.and_then(|sum| sum.checked_add(item.size));
+        }
         if total.is_none_or(|t| t > MAX_TOTAL_SIZE) {
             return Err(archive::Damaged(anyhow!(
                 "the file sizes recorded in this archive add up to more than any disk can hold, \
@@ -1066,7 +1085,10 @@ impl Job {
                     if let Ok(m) = fs::symlink_metadata(&p)
                         && m.is_file()
                     {
-                        found.push((p, m.len().next_multiple_of(4096)));
+                        found.push((
+                            p,
+                            m.len().checked_next_multiple_of(4096).unwrap_or(u64::MAX),
+                        ));
                     }
                 }
             }
@@ -1083,9 +1105,11 @@ impl Job {
         let dest = out.join(&item.path);
         [part_path(&dest), dest]
             .iter()
-            .find_map(|p| fs::metadata(p).ok())
+            .find_map(|p| fs::symlink_metadata(p).ok().filter(|m| m.is_file()))
             .map_or(0, |m| {
-                (m.len().next_multiple_of(4096)).saturating_sub(r.written.next_multiple_of(4096))
+                let on_disk = m.len().checked_next_multiple_of(4096).unwrap_or(u64::MAX);
+                let written = r.written.checked_next_multiple_of(4096).unwrap_or(u64::MAX);
+                on_disk.saturating_sub(written)
             })
     }
 
@@ -1752,7 +1776,12 @@ impl Run<'_> {
                     let f = open
                         .take()
                         .ok_or_else(|| anyhow!("the tar stream ends a file it never began"))?;
-                    let pad = f.item.size.next_multiple_of(4096) - f.item.size;
+                    let pad = f
+                        .item
+                        .size
+                        .checked_next_multiple_of(4096)
+                        .unwrap_or(u64::MAX)
+                        - f.item.size;
                     let path = f.item.path.clone();
                     let parent = f.dest.parent().map(Path::to_path_buf);
                     f.finish()
@@ -1871,7 +1900,7 @@ impl Run<'_> {
         punching: Option<Punch>,
     ) -> Result<()> {
         let avail = fsutil::available_space(out)?.saturating_sub(self.keep_free);
-        let left = left.next_multiple_of(4096);
+        let left = left.checked_next_multiple_of(4096).unwrap_or(u64::MAX);
         let need = match punching {
             Some(punch) => (stream_step() + BUF_SIZE as u64 + 2 * punch.margin).min(left),
             None => left,
@@ -2884,6 +2913,63 @@ mod tests {
         two.items.extend(unit(0, "g", half).items);
         assert_eq!(two.size(), u64::MAX);
         assert_eq!(on_disk(&two), u64::MAX);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn past_resume_point_handles_overflow_and_ignores_non_files() {
+        let (dir, storage) = storage("past-resume-overflow");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let file = out.join("marker.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let mut job = Job::build(
+            storage.clone(),
+            opened(vec![unit(10, "marker.txt", 5)], 40),
+            64,
+        )
+        .unwrap();
+        job.resume = Some(Resume {
+            unit: 10,
+            written: u64::MAX,
+            bit: 0,
+            crc: 0,
+            stream: None,
+        });
+        assert_eq!(job.past_resume_point(&out), 0);
+
+        // A directory at the entry path must not be counted as a partial file.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        job.resume.as_mut().unwrap().written = 0;
+        assert_eq!(job.past_resume_point(&out), 0);
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn too_many_entries_are_refused() {
+        let (dir, storage) = storage("too-many-entries");
+        let items: Vec<Item> = (0..=archive::MAX_SCAN_ENTRIES)
+            .map(|i| Item {
+                path: PathBuf::from(format!("f{i}")),
+                size: 0,
+                kind: Kind::File,
+                mode: None,
+                mtime: None,
+            })
+            .collect();
+        let unit = Unit {
+            start: 0,
+            key: 0,
+            items,
+            encrypted: false,
+        };
+        let err = Job::build(storage, opened(vec![unit], 40), 64)
+            .err()
+            .unwrap();
+        assert!(err.is::<archive::Damaged>(), "{err:#}");
         fs::remove_dir_all(&dir).unwrap();
     }
 }
