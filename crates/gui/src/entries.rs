@@ -7,7 +7,7 @@ use crate::EntryRow;
 use hatchzip_core::{archive::Kind, engine::Job, human};
 use slint::{Model, ModelNotify, ModelTracker};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 
 pub struct Entry {
     path: Box<str>,
@@ -45,11 +45,21 @@ struct Node {
 /// folder, the size of it all, and whether it is the selection.
 pub type DragRows = (Vec<(String, bool)>, u64, bool);
 
+/// What a selection change touched in the visible rows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SelectionChange {
+    None,
+    Row(usize),
+    Reset,
+}
+
 pub struct Entries {
     nodes: Vec<Node>,
     visible: Vec<(usize, i32)>,
     /// The row a Shift-click selects from: the last one clicked.
     anchor: Option<usize>,
+    selected_nodes: BTreeSet<usize>,
+    chosen_count: usize,
 }
 
 impl Entries {
@@ -61,6 +71,8 @@ impl Entries {
             }],
             visible: Vec::new(),
             anchor: None,
+            selected_nodes: BTreeSet::new(),
+            chosen_count: 0,
         };
         let mut folders: HashMap<(usize, String), usize> = HashMap::new();
         for entry in entries {
@@ -195,28 +207,40 @@ impl Entries {
     /// Changes the selection with the row at `row`: `mode` 0 chooses
     /// nothing and only makes it where a Shift-click starts, 1 adds it or
     /// takes it out, 2 selects every row from the last one clicked to it,
-    /// and 3 empties the selection. Returns the visible rows whose look
-    /// changed.
-    pub fn choose(&mut self, row: usize, mode: i32) -> Vec<usize> {
+    /// and 3 empties the selection.
+    pub fn choose(&mut self, row: usize, mode: i32) -> SelectionChange {
         let node = self.visible.get(row).map(|&(n, _)| n);
         if mode == 0 {
             self.anchor = node.or(self.anchor);
-            return Vec::new();
+            return SelectionChange::None;
         }
         let node = match (mode, node) {
             (3, _) => 0,
             (_, Some(n)) => n,
-            (_, None) => return Vec::new(),
+            (_, None) => return SelectionChange::None,
         };
-        let before: Vec<bool> = self
-            .visible
-            .iter()
-            .map(|&(n, _)| self.nodes[n].selected)
-            .collect();
         match mode {
             1 => {
-                self.nodes[node].selected = !self.nodes[node].selected;
+                let now_selected = !self.nodes[node].selected;
+                self.nodes[node].selected = now_selected;
                 self.anchor = Some(node);
+                if now_selected {
+                    self.selected_nodes.insert(node);
+                } else {
+                    self.selected_nodes.remove(&node);
+                }
+                if !self.inside_chosen(node) {
+                    if !self.nodes[node].dir {
+                        if now_selected {
+                            self.chosen_count += 1;
+                        } else {
+                            self.chosen_count -= 1;
+                        }
+                    } else {
+                        self.recompute_chosen_count();
+                    }
+                }
+                SelectionChange::Row(row)
             }
             2 => {
                 // The anchor may be inside a folder closed since; the range
@@ -226,39 +250,54 @@ impl Entries {
                     .and_then(|a| self.visible.iter().position(|&(n, _)| n == a))
                     .unwrap_or(row);
                 self.clear_selection();
-                for i in from.min(row)..=from.max(row) {
-                    let n = self.visible[i].0;
+                for &(n, _) in &self.visible[from.min(row)..=from.max(row)] {
                     self.nodes[n].selected = true;
+                    self.selected_nodes.insert(n);
+                }
+                self.recompute_chosen_count();
+                SelectionChange::Reset
+            }
+            _ => {
+                if self.clear_selection() {
+                    SelectionChange::Reset
+                } else {
+                    SelectionChange::None
                 }
             }
-            _ => self.clear_selection(),
         }
-        before
-            .iter()
-            .enumerate()
-            .filter(|&(i, was)| self.nodes[self.visible[i].0].selected != *was)
-            .map(|(i, _)| i)
-            .collect()
     }
 
-    fn clear_selection(&mut self) {
-        for n in &mut self.nodes {
-            n.selected = false;
+    fn clear_selection(&mut self) -> bool {
+        if self.selected_nodes.is_empty() {
+            return false;
         }
+        for node in std::mem::take(&mut self.selected_nodes) {
+            self.nodes[node].selected = false;
+        }
+        self.chosen_count = 0;
+        true
+    }
+
+    fn recompute_chosen_count(&mut self) {
+        self.chosen_count = self
+            .selected_nodes
+            .iter()
+            .filter(|&&i| !self.inside_chosen(i))
+            .count();
     }
 
     /// How many paths [`Self::chosen`] gives, without building them.
     pub fn chosen_count(&self) -> usize {
-        (1..self.nodes.len())
-            .filter(|&i| self.nodes[i].selected && !self.inside_chosen(i))
-            .count()
+        self.chosen_count
     }
 
     /// The paths to extract: every chosen row, except those inside a chosen
     /// folder, which comes with everything in it anyway.
     pub fn chosen(&self) -> Vec<String> {
-        (1..self.nodes.len())
-            .filter(|&i| self.nodes[i].selected && !self.inside_chosen(i))
+        self.selected_nodes
+            .iter()
+            .copied()
+            .filter(|&i| !self.inside_chosen(i))
             .map(|i| self.path(i))
             .collect()
     }
@@ -271,8 +310,10 @@ impl Entries {
         let &(node, _) = self.visible.get(row)?;
         let chosen = self.nodes[node].selected || self.inside_chosen(node);
         let picked: Vec<usize> = if chosen {
-            (1..self.nodes.len())
-                .filter(|&i| self.nodes[i].selected && !self.inside_chosen(i))
+            self.selected_nodes
+                .iter()
+                .copied()
+                .filter(|&i| !self.inside_chosen(i))
                 .collect()
         } else {
             vec![node]
@@ -372,11 +413,17 @@ impl EntriesModel {
 
     /// See [`Entries::choose`]. Returns how many rows are chosen now.
     pub fn choose(&self, row: usize, mode: i32) -> usize {
-        let changed = self.tree.borrow_mut().choose(row, mode);
-        for r in changed {
-            self.notify.row_changed(r);
+        let (change, count) = {
+            let mut tree = self.tree.borrow_mut();
+            let change = tree.choose(row, mode);
+            (change, tree.chosen_count())
+        };
+        match change {
+            SelectionChange::None => {}
+            SelectionChange::Row(r) => self.notify.row_changed(r),
+            SelectionChange::Reset => self.notify.reset(),
         }
-        self.tree.borrow().chosen_count()
+        count
     }
 
     pub fn chosen(&self) -> Vec<String> {
@@ -667,5 +714,177 @@ mod tests {
         assert_eq!(tree.visible.len(), 100_001);
         assert_eq!(tree.nodes[1].size, 100_000);
         assert!(tree.rows().iter().all(|r| r.name != "file"));
+    }
+
+    #[test]
+    fn nested_folder_and_child_toggles_keep_chosen_count_exact() {
+        let mut tree = Entries::new(vec![
+            file("a/b/c.txt", 1),
+            file("a/b/d.txt", 2),
+            file("a/e.txt", 3),
+            file("f.txt", 4),
+        ]);
+        // Expand a (row 0) and a/b (row 1): visible is a, a/b, a/b/c.txt, a/b/d.txt, a/e.txt, f.txt.
+        tree.toggle(0, Some(true));
+        tree.toggle(1, Some(true));
+
+        // Select two leaves inside a/b.
+        assert_eq!(tree.choose(2, 1), SelectionChange::Row(2));
+        assert_eq!(tree.chosen_count(), 1);
+        assert_eq!(tree.choose(3, 1), SelectionChange::Row(3));
+        assert_eq!(tree.chosen_count(), 2);
+
+        // Selecting a/b shadows both leaves -> count drops to 1.
+        assert_eq!(tree.choose(1, 1), SelectionChange::Row(1));
+        assert_eq!(tree.chosen_count(), 1);
+        assert_eq!(tree.chosen(), ["a/b"]);
+
+        // Toggling a shadowed leaf does not change count.
+        assert_eq!(tree.choose(2, 1), SelectionChange::Row(2));
+        assert_eq!(tree.chosen_count(), 1);
+        assert_eq!(tree.chosen(), ["a/b"]);
+
+        // Selecting root folder a shadows a/b and its remaining leaf.
+        assert_eq!(tree.choose(0, 1), SelectionChange::Row(0));
+        assert_eq!(tree.chosen_count(), 1);
+        assert_eq!(tree.chosen(), ["a"]);
+
+        // Deselecting a unshadows a/b (which still shadows d.txt).
+        assert_eq!(tree.choose(0, 1), SelectionChange::Row(0));
+        assert_eq!(tree.chosen_count(), 1);
+        assert_eq!(tree.chosen(), ["a/b"]);
+
+        // Deselecting a/b unshadows d.txt.
+        assert_eq!(tree.choose(1, 1), SelectionChange::Row(1));
+        assert_eq!(tree.chosen_count(), 1);
+        assert_eq!(tree.chosen(), ["a/b/d.txt"]);
+
+        // Deselecting d.txt leaves nothing chosen.
+        assert_eq!(tree.choose(3, 1), SelectionChange::Row(3));
+        assert_eq!(tree.chosen_count(), 0);
+        assert!(tree.chosen().is_empty());
+    }
+
+    #[test]
+    fn selection_changes_match_notification_batches() {
+        let mut tree = Entries::new(vec![
+            file("a.txt", 1),
+            file("b.txt", 2),
+            file("c.txt", 3),
+            file("d/e.txt", 4),
+        ]);
+        // Plain click and empty clear emit no notification.
+        assert_eq!(tree.choose(1, 0), SelectionChange::None);
+        assert_eq!(tree.choose(0, 3), SelectionChange::None);
+        assert_eq!(tree.choose(99, 1), SelectionChange::None);
+        assert_eq!(tree.choose(99, 2), SelectionChange::None);
+
+        // Single toggle emits Row(row).
+        assert_eq!(tree.choose(1, 1), SelectionChange::Row(1));
+        assert_eq!(tree.chosen_count(), 1);
+
+        // Range selection emits Reset.
+        assert_eq!(tree.choose(3, 2), SelectionChange::Reset);
+        assert_eq!(tree.chosen_count(), 3);
+        assert_eq!(tree.chosen(), ["a.txt", "b.txt", "c.txt"]);
+
+        // Non-empty clear emits Reset; second clear emits None.
+        assert_eq!(tree.choose(0, 3), SelectionChange::Reset);
+        assert_eq!(tree.chosen_count(), 0);
+        assert_eq!(tree.choose(0, 3), SelectionChange::None);
+
+        // Collapsed selection still triggers Reset on clear.
+        tree.toggle(0, Some(true));
+        assert_eq!(tree.choose(1, 1), SelectionChange::Row(1));
+        tree.toggle(0, Some(false));
+        assert_eq!(tree.chosen_count(), 1);
+        assert_eq!(tree.chosen(), ["d/e.txt"]);
+        assert_eq!(tree.choose(0, 3), SelectionChange::Reset);
+        assert_eq!(tree.chosen_count(), 0);
+        assert!(tree.chosen().is_empty());
+    }
+
+    #[test]
+    fn range_selection_across_expanded_folder_shadows_children() {
+        let model = EntriesModel::new(Entries::new(vec![
+            file("dir/one.txt", 1),
+            file("dir/two.txt", 2),
+            file("z.txt", 3),
+        ]));
+        // Expand dir: visible rows are dir (0), dir/one.txt (1), dir/two.txt (2), z.txt (3).
+        model.toggle(0, Some(true));
+        assert_eq!(model.choose(0, 0), 0);
+        // Shift-click from dir to z.txt selects all 4 rows, but only dir and z.txt are top-level.
+        assert_eq!(model.choose(3, 2), 2);
+        assert_eq!(model.chosen(), ["dir", "z.txt"]);
+        // Anchor inside a collapsed folder falls back to the clicked row.
+        assert_eq!(model.choose(1, 0), 2);
+        model.toggle(0, Some(false));
+        assert_eq!(model.choose(1, 2), 1);
+        assert_eq!(model.chosen(), ["z.txt"]);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_choose_100k_entries() {
+        use std::time::Instant;
+
+        let entries = (0..100_000)
+            .map(|i| file(&format!("root/{i:06}/file"), 1))
+            .collect();
+        let model = EntriesModel::new(Entries::new(entries));
+        let iters = 200;
+
+        let start = Instant::now();
+        for i in 0..iters {
+            assert_eq!(model.choose(1 + (i % 100_000), 0), 0);
+        }
+        let mode0 = start.elapsed();
+
+        let start = Instant::now();
+        for i in 0..iters {
+            let _ = model.choose(1 + (i % 100_000), 1);
+        }
+        let mode1 = start.elapsed();
+
+        let _ = model.choose(1, 0);
+        let start = Instant::now();
+        for _ in 0..20 {
+            assert_eq!(model.choose(500, 2), 500);
+        }
+        let mode2 = start.elapsed();
+
+        let start = Instant::now();
+        for _ in 0..20 {
+            let _ = model.choose(1, 0);
+            let _ = model.choose(500, 2);
+            let t = Instant::now();
+            assert_eq!(model.choose(0, 3), 0);
+            let _ = t.elapsed();
+        }
+        let mode3_clear_empty_start = Instant::now();
+        for _ in 0..iters {
+            assert_eq!(model.choose(0, 3), 0);
+        }
+        let mode3_empty = mode3_clear_empty_start.elapsed();
+        let _ = start.elapsed();
+
+        let mut mode3_nonempty = std::time::Duration::ZERO;
+        for _ in 0..20 {
+            let _ = model.choose(1, 0);
+            let _ = model.choose(500, 2);
+            let t = Instant::now();
+            assert_eq!(model.choose(0, 3), 0);
+            mode3_nonempty += t.elapsed();
+        }
+
+        println!(
+            "bench_choose_100k_entries: mode0={:?}/op, mode1={:?}/op, mode2(500)={:?}/op, mode3_nonempty(500)={:?}/op, mode3_empty={:?}/op",
+            mode0 / iters as u32,
+            mode1 / iters as u32,
+            mode2 / 20,
+            mode3_nonempty / 20,
+            mode3_empty / iters as u32,
+        );
     }
 }

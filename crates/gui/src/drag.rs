@@ -16,8 +16,8 @@
 
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -215,31 +215,157 @@ pub fn extract_all(drag: &Drag, work: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Coordinates all file promises from one drag gesture so the archive is
+/// opened and extracted once into a shared staging folder on the destination
+/// volume instead of once per promised entry.
+#[allow(dead_code)] // Only the platforms with file promises use it.
+pub struct PromiseBatch {
+    source: Source,
+    entries: Vec<PathBuf>,
+    state: Mutex<BatchInner>,
+}
+
+#[allow(dead_code)]
+struct BatchInner {
+    stage: BatchStage,
+    remaining: usize,
+}
+
+#[allow(dead_code)]
+enum BatchStage {
+    Pending,
+    Ready(PathBuf),
+    Failed(BatchError),
+    Cleaned,
+}
+
+#[allow(dead_code)]
+enum BatchError {
+    NoSpace,
+    Other(String),
+}
+
+#[allow(dead_code)]
+impl BatchError {
+    fn to_error(&self) -> anyhow::Error {
+        match self {
+            Self::NoSpace => NoSpace.into(),
+            Self::Other(msg) => anyhow::anyhow!("{msg}"),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl BatchInner {
+    fn finish_one(&mut self) -> Result<()> {
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining == 0
+            && let BatchStage::Ready(work) = std::mem::replace(&mut self.stage, BatchStage::Cleaned)
+        {
+            fs::remove_dir_all(&work).with_context(|| format!("removing {}", work.display()))?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+impl PromiseBatch {
+    pub fn new(source: Source, entries: Vec<PathBuf>) -> Self {
+        let remaining = entries.len();
+        Self {
+            source,
+            entries,
+            state: Mutex::new(BatchInner {
+                stage: BatchStage::Pending,
+                remaining,
+            }),
+        }
+    }
+
+    /// Writes `entry` to `dest` from the batch's shared staging folder,
+    /// extracting all entries in the batch on the first promise request.
+    pub fn write(&self, entry: &Path, dest: &Path) -> Result<()> {
+        if dest.symlink_metadata().is_ok() {
+            let mut inner = self.state.lock().expect("drag batch lock poisoned");
+            let _ = inner.finish_one();
+            bail!("{} already exists", dest.display());
+        }
+        let Some(parent) = dest.parent() else {
+            let mut inner = self.state.lock().expect("drag batch lock poisoned");
+            let _ = inner.finish_one();
+            bail!("{} has no folder to go in", dest.display());
+        };
+        let mut inner = self.state.lock().expect("drag batch lock poisoned");
+        let work = match &inner.stage {
+            BatchStage::Pending => {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let work = parent.join(format!(
+                    ".{PREFIX}{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                match extract(&self.source, &self.entries, &work) {
+                    Ok(_) => {
+                        inner.stage = BatchStage::Ready(work.clone());
+                        work
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&work);
+                        let err = if e.is::<NoSpace>() {
+                            BatchError::NoSpace
+                        } else {
+                            BatchError::Other(format!("{e:#}"))
+                        };
+                        inner.stage = BatchStage::Failed(err);
+                        inner.remaining = inner.remaining.saturating_sub(1);
+                        return Err(e);
+                    }
+                }
+            }
+            BatchStage::Ready(work) => work.clone(),
+            BatchStage::Failed(err) => {
+                let err = err.to_error();
+                inner.remaining = inner.remaining.saturating_sub(1);
+                return Err(err);
+            }
+            BatchStage::Cleaned => {
+                bail!("drag staging folder was already cleaned up");
+            }
+        };
+        let from = extracted(&work, entry);
+        let moved = fs::rename(&from, dest)
+            .with_context(|| format!("moving {} to {}", from.display(), dest.display()));
+        let cleanup = inner.finish_one();
+        moved?;
+        cleanup
+    }
+
+    /// Records that one promise in the batch will not be written (for example,
+    /// when a drop target had no file URL), cleaning up staging once none remain.
+    pub fn skip_one(&self) {
+        if let Ok(mut inner) = self.state.lock() {
+            let _ = inner.finish_one();
+        }
+    }
+}
+
+impl Drop for PromiseBatch {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.state.lock()
+            && let BatchStage::Ready(work) =
+                std::mem::replace(&mut inner.stage, BatchStage::Cleaned)
+        {
+            let _ = fs::remove_dir_all(&work);
+        }
+    }
+}
+
 /// Writes `entry` to `dest`, a path that does not exist yet, as the Finder
 /// asks for a file promise: extracts it into a hidden folder next to `dest`,
 /// on the same disk, then moves it into place and removes the folder.
 #[allow(dead_code)] // Only the platforms with file promises use it.
 pub fn write_promise(source: &Source, entry: &Path, dest: &Path) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    if dest.symlink_metadata().is_ok() {
-        bail!("{} already exists", dest.display());
-    }
-    let Some(parent) = dest.parent() else {
-        bail!("{} has no folder to go in", dest.display());
-    };
-    let work = parent.join(format!(
-        ".{PREFIX}{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = extract(source, &[entry.to_path_buf()], &work).and_then(|_| {
-        let from = extracted(&work, entry);
-        fs::rename(&from, dest)
-            .with_context(|| format!("moving {} to {}", from.display(), dest.display()))
-    });
-    let cleaned = fs::remove_dir_all(&work);
-    result?;
-    cleaned.with_context(|| format!("removing {}", work.display()))
+    PromiseBatch::new(source.clone(), vec![entry.to_path_buf()]).write(entry, dest)
 }
 
 /// Removes this process's folder of dragged entries. Called when the app
@@ -472,5 +598,97 @@ mod tests {
         expected.push("a");
         expected.push("b.txt");
         assert_eq!(extracted(work, Path::new("a/b.txt")), expected);
+    }
+
+    #[test]
+    fn promise_batch_opens_archive_once_for_multiple_entries_and_cleans_up() {
+        state_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_zip(dir.path());
+        let dest_dir = dir.path().join("Desktop");
+        fs::create_dir(&dest_dir).unwrap();
+
+        let entries = vec![
+            PathBuf::from("game/readme.txt"),
+            PathBuf::from("game/data/0.bin"),
+            PathBuf::from("game/data/1.bin"),
+            PathBuf::from("game/data/2.bin"),
+        ];
+        let batch = PromiseBatch::new(source(&archive), entries.clone());
+        let opens_before = session::open_count();
+        for entry in &entries {
+            let dest = dest_dir.join(entry.file_name().unwrap());
+            batch.write(entry, &dest).unwrap();
+        }
+        assert_eq!(
+            session::open_count() - opens_before,
+            1,
+            "batched promises must open the archive only once"
+        );
+        assert_eq!(fs::read(dest_dir.join("readme.txt")).unwrap(), b"hello\n");
+        for i in 0..3u8 {
+            assert_eq!(
+                fs::read(dest_dir.join(format!("{i}.bin"))).unwrap(),
+                vec![i; 10_000]
+            );
+        }
+        let mut names: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["0.bin", "1.bin", "2.bin", "readme.txt"],
+            "shared staging folder must be removed once all promises finish"
+        );
+    }
+
+    #[test]
+    fn promise_batch_cleans_up_staging_on_error_and_partial_drop() {
+        state_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_zip(dir.path());
+        let dest_dir = dir.path().join("Desktop");
+        fs::create_dir(&dest_dir).unwrap();
+
+        // Missing entry fails extraction once, cleans up staging, and fails remaining promises
+        // without reopening the archive.
+        let batch = PromiseBatch::new(
+            source(&archive),
+            vec![PathBuf::from("game/readme.txt"), PathBuf::from("missing")],
+        );
+        let opens_before = session::open_count();
+        assert!(
+            batch
+                .write(Path::new("game/readme.txt"), &dest_dir.join("readme.txt"))
+                .is_err()
+        );
+        assert!(
+            batch
+                .write(Path::new("missing"), &dest_dir.join("missing"))
+                .is_err()
+        );
+        assert_eq!(session::open_count() - opens_before, 1);
+        assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 0);
+
+        // If Finder cancels after 1 of 2 promises, dropping the batch cleans up staging.
+        {
+            let batch = PromiseBatch::new(
+                source(&archive),
+                vec![
+                    PathBuf::from("game/readme.txt"),
+                    PathBuf::from("game/data/0.bin"),
+                ],
+            );
+            batch
+                .write(Path::new("game/readme.txt"), &dest_dir.join("readme.txt"))
+                .unwrap();
+        }
+        let names: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["readme.txt"], "staging removed on batch drop");
     }
 }
