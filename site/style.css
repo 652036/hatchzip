@@ -249,6 +249,12 @@ img.shot {
   overflow: hidden;
 }
 
+.hero-demo .motion-switch {
+  bottom: 12px;
+  inset-inline-end: 16px;
+  scroll-margin-block: 28px 16px;
+}
+
 .hero-demo-bar {
   display: flex;
   align-items: center;
