@@ -1066,7 +1066,10 @@ impl Job {
                     if let Ok(m) = fs::symlink_metadata(&p)
                         && m.is_file()
                     {
-                        found.push((p, m.len().next_multiple_of(4096)));
+                        found.push((
+                            p,
+                            m.len().checked_next_multiple_of(4096).unwrap_or(u64::MAX),
+                        ));
                     }
                 }
             }
@@ -1085,7 +1088,10 @@ impl Job {
             .iter()
             .find_map(|p| fs::metadata(p).ok())
             .map_or(0, |m| {
-                (m.len().next_multiple_of(4096)).saturating_sub(r.written.next_multiple_of(4096))
+                m.len()
+                    .checked_next_multiple_of(4096)
+                    .unwrap_or(u64::MAX)
+                    .saturating_sub(r.written.checked_next_multiple_of(4096).unwrap_or(u64::MAX))
             })
     }
 
@@ -1752,13 +1758,18 @@ impl Run<'_> {
                     let f = open
                         .take()
                         .ok_or_else(|| anyhow!("the tar stream ends a file it never began"))?;
-                    let pad = f.item.size.next_multiple_of(4096) - f.item.size;
+                    let pad = f
+                        .item
+                        .size
+                        .checked_next_multiple_of(4096)
+                        .unwrap_or(u64::MAX)
+                        - f.item.size;
                     let path = f.item.path.clone();
                     let parent = f.dest.parent().map(Path::to_path_buf);
                     f.finish()
                         .with_context(|| format!("extracting '{}'", path.display()))?;
                     dirs.extend(parent);
-                    since_point += pad;
+                    since_point = since_point.saturating_add(pad);
                     left = left.saturating_sub(pad);
                 }
                 Event::Point => {
@@ -1871,7 +1882,7 @@ impl Run<'_> {
         punching: Option<Punch>,
     ) -> Result<()> {
         let avail = fsutil::available_space(out)?.saturating_sub(self.keep_free);
-        let left = left.next_multiple_of(4096);
+        let left = left.checked_next_multiple_of(4096).unwrap_or(u64::MAX);
         let need = match punching {
             Some(punch) => (stream_step() + BUF_SIZE as u64 + 2 * punch.margin).min(left),
             None => left,
