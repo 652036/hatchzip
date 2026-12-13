@@ -971,3 +971,40 @@ fn restore_after_the_final_commit_says_everything_is_extracted() {
     assert_tree(&out, &files);
     assert_consumed(&archive);
 }
+
+/// A crafted 44-byte `.tar.xz` with a 10-byte varint in its index must fail
+/// cleanly with exit code 4 instead of overflowing or panicking.
+#[test]
+fn crafted_xz_with_ten_byte_varint_fails_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("crafted.tar.xz");
+
+    let mut bytes = Vec::with_capacity(44);
+    bytes.extend_from_slice(b"\xFD7zXZ\x00\x00\x00");
+    bytes.extend_from_slice(&crc32fast::hash(&[0x00, 0x00]).to_le_bytes());
+
+    let mut index_body = vec![0x00, 0x01];
+    index_body.extend_from_slice(&[0xFF; 9]);
+    index_body.extend_from_slice(&[0x01, 0x00, 0x00, 0x00, 0x00]);
+    bytes.extend_from_slice(&index_body);
+    bytes.extend_from_slice(&crc32fast::hash(&index_body).to_le_bytes());
+
+    let backward = ((index_body.len() / 4) as u32).to_le_bytes();
+    let mut footer_body = Vec::with_capacity(6);
+    footer_body.extend_from_slice(&backward);
+    footer_body.extend_from_slice(&[0x00, 0x00]);
+    bytes.extend_from_slice(&crc32fast::hash(&footer_body).to_le_bytes());
+    bytes.extend_from_slice(&footer_body);
+    bytes.extend_from_slice(b"YZ");
+    assert_eq!(bytes.len(), 44);
+
+    fs::write(&archive, &bytes).unwrap();
+    let run = hatchzip(&["list", archive.to_str().unwrap()], &[]);
+    assert_eq!(run.status.code(), Some(4), "{run:?}");
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("overflows 63 bits"),
+        "expected clean varint error, got: {stderr}"
+    );
+    assert!(!stderr.contains("panicked"), "{stderr}");
+}

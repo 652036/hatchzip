@@ -443,7 +443,9 @@ impl Gzip {
             }
             let n = self.z.read(buf)?;
             self.crc.update(&buf[..n]);
-            self.len += n as u64;
+            // RFC 1952 ISIZE is the uncompressed length modulo 2^32, so wrapping
+            // preserves trailer checks without panicking on untrusted resume state.
+            self.len = self.len.wrapping_add(n as u64);
             if self.z.done {
                 self.z.give_back_unused();
                 self.trailer()?;
@@ -960,6 +962,29 @@ mod tests {
                 assert!(got == data, "buffers {input}/{output}: wrong output");
             }
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn gzip_resume_with_max_member_len_wraps_instead_of_panicking() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-gzmax-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = b"hello gzip resume world";
+        let member = gzip_member(data, 6, 0);
+        let path = dir.join("max-len.gz");
+        std::fs::write(&path, &member).unwrap();
+
+        // Start right after the 10-byte minimal gzip header with member_len = u64::MAX.
+        let point = GzPoint {
+            bit: 10 * 8,
+            member_start: false,
+            crc: 0,
+            len: u64::MAX,
+            window: Vec::new(),
+        };
+        let mut g = open_gzip(&path, &point);
+        let err = gzip_decode_all(&mut g).unwrap_err();
+        assert!(format!("{err:#}").contains("length mismatch"), "{err:#}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
