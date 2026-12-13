@@ -975,3 +975,124 @@ fn points_closer_than_a_block_still_free_space() {
         "only {freed} bytes freed of {before}; points 50 KiB apart inside a 64 KiB punch unit freed nothing"
     );
 }
+
+/// Crafted sidecar journals with overflowing `tar_pos`, `member_len`, or
+/// `TarAt::File.size` must fail cleanly instead of panicking.
+#[test]
+fn crafted_journal_cursor_overflows_fail_cleanly() {
+    let mut small = Files::new();
+    small.insert("hello.txt".into(), b"hello world\n".to_vec());
+    let tar = tar_bytes(&small);
+    let gz = gzip(&tar, &[], 6);
+
+    let cases = [
+        (
+            "tar_pos_max",
+            serde_json::json!({
+                "unit": 0,
+                "written": 0,
+                "bit": 0,
+                "crc": 0,
+                "stream": {
+                    "kind": "gzip",
+                    "member_start": true,
+                    "member_crc": 0,
+                    "member_len": 0,
+                    "window": "",
+                    "tar_pos": u64::MAX,
+                    "at": "boundary"
+                }
+            }),
+            "overflows",
+        ),
+        (
+            "member_len_max",
+            serde_json::json!({
+                "unit": 0,
+                "written": 0,
+                "bit": 80,
+                "crc": 0,
+                "stream": {
+                    "kind": "gzip",
+                    "member_start": false,
+                    "member_crc": 0,
+                    "member_len": u64::MAX,
+                    "window": "",
+                    "tar_pos": 0,
+                    "at": "boundary"
+                }
+            }),
+            "length mismatch",
+        ),
+        (
+            "file_size_max",
+            serde_json::json!({
+                "unit": 0,
+                "written": 0,
+                "bit": 0,
+                "crc": 0,
+                "stream": {
+                    "kind": "gzip",
+                    "member_start": true,
+                    "member_crc": 0,
+                    "member_len": 0,
+                    "window": "",
+                    "tar_pos": 512,
+                    "at": {
+                        "file": {
+                            "path": "hello.txt",
+                            "size": u64::MAX,
+                            "mode": null,
+                            "mtime": null,
+                            "data_start": 512
+                        }
+                    }
+                }
+            }),
+            "inconsistent",
+        ),
+    ];
+
+    for (label, resume, expected_err) in cases {
+        let tmp = TempDir::new().unwrap();
+        let archive = tmp.path().join(format!("{label}.tar.gz"));
+        fs::write(&archive, &gz).unwrap();
+        let [journal, tail] = side_files(&archive);
+        let size = gz.len() as u64;
+        fs::write(&tail, b"").unwrap();
+        fs::write(
+            &journal,
+            serde_json::json!({
+                "version": 3,
+                "format": "tar.gz",
+                "parts": [[&archive, size]],
+                "tail_start": size,
+                "tail_crc": 0,
+                "output": tmp.path().join("out"),
+                "total_size": 0,
+                "committed_len": size,
+                "links": [],
+                "resume": resume
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let run = hatchzip(&["list", archive.to_str().unwrap()], &[]);
+        assert!(
+            !run.status.success(),
+            "{label}: expected clean failure, got success"
+        );
+        assert_ne!(
+            run.status.code(),
+            Some(101),
+            "{label}: process panicked: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains(expected_err),
+            "{label}: expected '{expected_err}' in stderr, got: {stderr}"
+        );
+    }
+}
