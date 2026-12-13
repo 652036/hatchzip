@@ -376,16 +376,16 @@ impl<F: Feed> TarStream<F> {
             match &mut self.state {
                 State::File { left, .. } => {
                     let n = (*left).min(avail).min(max as u64) as usize;
+                    advance_tar_pos(&mut self.tar_pos, n as u64)?;
                     *left -= n as u64;
                     self.pos += n;
-                    self.tar_pos = self.tar_pos.saturating_add(n as u64);
                     return Ok(Event::Data(&self.buf[self.pos - n..self.pos]));
                 }
                 State::Skip(left) => {
                     let n = (*left).min(avail);
+                    advance_tar_pos(&mut self.tar_pos, n)?;
                     *left -= n;
                     self.pos += n as usize;
-                    self.tar_pos = self.tar_pos.saturating_add(n);
                 }
                 State::Trailer => {
                     if self.buf[self.pos..self.len].iter().any(|b| *b != 0) {
@@ -395,15 +395,15 @@ impl<F: Feed> TarStream<F> {
                             self.tar_pos
                         );
                     }
+                    advance_tar_pos(&mut self.tar_pos, avail)?;
                     self.pos = self.len;
-                    self.tar_pos = self.tar_pos.saturating_add(avail);
                 }
                 State::Header(held) => match group(held)? {
                     Group::Need(k) => {
                         let n = (k as u64).min(avail) as usize;
+                        advance_tar_pos(&mut self.tar_pos, n as u64)?;
                         held.extend_from_slice(&self.buf[self.pos..self.pos + n]);
                         self.pos += n;
-                        self.tar_pos = self.tar_pos.saturating_add(n as u64);
                     }
                     Group::End => self.state = State::Trailer,
                     Group::Complete => {
@@ -426,7 +426,9 @@ impl<F: Feed> TarStream<F> {
             State::File {
                 item, data_start, ..
             } => (
-                self.tar_pos - data_start,
+                self.tar_pos.checked_sub(*data_start).ok_or_else(|| {
+                    anyhow!("the tar stream offset precedes the current file's start")
+                })?,
                 TarAt::File {
                     path: item.path.clone(),
                     size: item.size,
@@ -446,6 +448,13 @@ impl<F: Feed> TarStream<F> {
     pub(super) fn point_byte(&self) -> Option<u64> {
         self.feed.point_byte()
     }
+}
+
+fn advance_tar_pos(tar_pos: &mut u64, n: u64) -> Result<()> {
+    *tar_pos = tar_pos
+        .checked_add(n)
+        .ok_or_else(|| anyhow!("the tar stream offset overflows"))?;
+    Ok(())
 }
 
 pub(super) enum Group {
@@ -867,6 +876,137 @@ mod tests {
             json.get("combined_crc").is_none(),
             "combined_crc is new and stays out"
         );
+    }
+
+    struct SliceFeed<'a> {
+        data: &'a [u8],
+        pos: usize,
+    }
+
+    impl Feed for SliceFeed<'_> {
+        fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
+            let n = (self.data.len() - self.pos).min(buf.len());
+            buf[..n].copy_from_slice(&self.data[self.pos..self.pos + n]);
+            self.pos += n;
+            Ok(n)
+        }
+
+        fn restartable(&self) -> bool {
+            false
+        }
+
+        fn point(&self, tar_pos: u64, at: TarAt, written: u64) -> Result<Resume> {
+            Ok(Resume {
+                unit: 0,
+                written,
+                bit: 0,
+                crc: 0,
+                stream: Some(Box::new(StreamPoint {
+                    kind: CodecKind::Gzip,
+                    member_start: true,
+                    member_crc: 0,
+                    member_len: 0,
+                    window: Vec::new(),
+                    block: 0,
+                    level: None,
+                    combined_crc: None,
+                    tar_pos,
+                    at,
+                })),
+            })
+        }
+
+        fn point_byte(&self) -> Option<u64> {
+            None
+        }
+    }
+
+    fn resume_with(tar_pos: u64, written: u64, at: TarAt) -> Resume {
+        Resume {
+            unit: 0,
+            written,
+            bit: 0,
+            crc: 0,
+            stream: Some(Box::new(StreamPoint {
+                kind: CodecKind::Gzip,
+                member_start: true,
+                member_crc: 0,
+                member_len: 0,
+                window: Vec::new(),
+                block: 0,
+                level: None,
+                combined_crc: None,
+                tar_pos,
+                at,
+            })),
+        }
+    }
+
+    #[test]
+    fn tar_pos_overflow_in_resume_returns_error() {
+        let data = [0u8; 512];
+        for at in [TarAt::Boundary, TarAt::End] {
+            let resume = resume_with(u64::MAX, 0, at);
+            let mut stream = TarStream::new(
+                SliceFeed {
+                    data: &data,
+                    pos: 0,
+                },
+                Some(&resume),
+            )
+            .unwrap();
+            let Err(err) = stream.next(16) else {
+                panic!("expected tar_pos overflow error");
+            };
+            assert!(format!("{err:#}").contains("overflows"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn resumed_file_size_near_u64_max_returns_error() {
+        let point = StreamPoint {
+            kind: CodecKind::Gzip,
+            member_start: true,
+            member_crc: 0,
+            member_len: 0,
+            window: Vec::new(),
+            block: 0,
+            level: None,
+            combined_crc: None,
+            tar_pos: 512,
+            at: TarAt::File {
+                path: PathBuf::from("huge.bin"),
+                size: u64::MAX,
+                mode: None,
+                mtime: None,
+                data_start: 512,
+            },
+        };
+        let err = match resumed_state(&point, 0) {
+            Ok(_) => panic!("expected error for size = u64::MAX"),
+            Err(e) => e,
+        };
+        assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
+    }
+
+    #[test]
+    fn tar_stream_point_checks_data_start_underflow() {
+        let mut stream = TarStream::new(SliceFeed { data: &[], pos: 0 }, None).unwrap();
+        stream.tar_pos = 100;
+        stream.state = State::File {
+            item: Item {
+                path: PathBuf::from("file.bin"),
+                size: 16,
+                kind: Kind::File,
+                mode: None,
+                mtime: None,
+            },
+            data_start: 200,
+            left: 16,
+            pad: 496,
+        };
+        let err = stream.point().unwrap_err();
+        assert!(format!("{err:#}").contains("precedes"), "{err:#}");
     }
 
     #[test]
