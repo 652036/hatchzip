@@ -1,0 +1,158 @@
+name: PR 事件巡检
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: 要巡检的 PR 编号
+        required: true
+        type: number
+  pull_request_target:
+    types: [opened, reopened, synchronize, ready_for_review, review_requested, closed]
+  issue_comment:
+    types: [created]
+  pull_request_review:
+    types: [submitted]
+  pull_request_review_comment:
+    types: [created]
+
+permissions:
+  pull-requests: read
+  checks: read
+  statuses: read
+
+jobs:
+  triage:
+    if: github.event_name != 'issue_comment' || github.event.issue.pull_request != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: 检查当前 PR
+        uses: actions/github-script@ed597411d8f924073f98dfc5c65a23a2325f34cd # v8
+        with:
+          retries: 2
+          script: |
+            const event = context.payload;
+            const number = context.eventName === "workflow_dispatch"
+              ? Number(event.inputs?.pr_number)
+              : event.pull_request?.number ??
+                (event.issue?.pull_request ? event.issue.number : undefined);
+            if (!Number.isSafeInteger(number) || number < 1) {
+              if (context.eventName === "workflow_dispatch") {
+                throw new Error("请输入有效的 PR 编号。");
+              }
+              core.info("此事件没有可查询的 PR。");
+              return;
+            }
+
+            const { owner, repo } = context.repo;
+            const { repository } = await github.graphql(
+              `query ($owner: String!, $repo: String!, $number: Int!) {
+                repository(owner: $owner, name: $repo) {
+                  pullRequest(number: $number) {
+                    url title state isDraft mergeable mergeStateStatus reviewDecision headRefOid
+                    author { login }
+                    reviewThreads(first: 100) {
+                      nodes { isResolved isOutdated }
+                      pageInfo { hasNextPage }
+                    }
+                    commits(last: 1) {
+                      nodes {
+                        commit {
+                          oid
+                          statusCheckRollup {
+                            state
+                            contexts(first: 50) {
+                              nodes {
+                                ... on CheckRun { name conclusion }
+                                ... on StatusContext { context state }
+                              }
+                            }
+                          }
+                        }
+                      }
+                    }
+                  }
+                }
+              }`,
+              { owner, repo, number }
+            );
+            const pr = repository?.pullRequest;
+            if (!pr) throw new Error(`找不到 PR #${number}。`);
+
+            const commit = pr.commits.nodes[0]?.commit;
+            const checks = commit?.oid === pr.headRefOid ? commit.statusCheckRollup : null;
+            const failures = new Set([
+              "FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"
+            ]);
+            const failedChecks = (checks?.contexts?.nodes ?? []).filter(
+              check => failures.has(check?.conclusion ?? check?.state)
+            );
+            const unresolved = pr.reviewThreads.nodes.filter(thread => thread && !thread.isResolved);
+            const active = unresolved.filter(thread => !thread.isOutdated);
+            const outdated = unresolved.length - active.length;
+            const next = [];
+            if (pr.state === "MERGED") next.push("PR 已合并。");
+            else if (pr.state === "CLOSED") next.push("PR 已关闭。");
+            else {
+              if (pr.isDraft) next.push("PR 仍是草稿。");
+              if (pr.mergeable === "CONFLICTING") next.push("处理与目标分支的合并冲突。");
+              else if (pr.mergeStateStatus === "BEHIND") next.push("同步目标分支后重跑检查。");
+              if (failures.has(checks?.state) || failedChecks.length) {
+                next.push("核对失败或需人工操作的 CI。");
+              } else if (["PENDING", "EXPECTED"].includes(checks?.state)) {
+                next.push("等待 CI 完成。");
+              } else if (!checks) {
+                next.push("最新提交暂无可见 CI 结果。");
+              }
+              if (pr.reviewDecision === "CHANGES_REQUESTED" || active.length) {
+                next.push("核对待处理的审查意见。");
+              } else if (outdated || pr.reviewThreads.pageInfo.hasNextPage) {
+                next.push("核对旧提交或尚未列出的审查线程。");
+              }
+              if (!next.length) next.push("等待下一步审查或维护者处理。");
+            }
+
+            const labels = {
+              opened: "新 PR", reopened: "重新打开", synchronize: "新提交",
+              ready_for_review: "转为可审查", review_requested: "请求审查", closed: "关闭或合并"
+            };
+            const trigger = {
+              workflow_dispatch: "手动巡检",
+              pull_request_target: labels[event.action],
+              issue_comment: "新 PR 评论",
+              pull_request_review: `提交审查（${event.review?.state ?? "未知"}）`,
+              pull_request_review_comment: "新行内审查评论"
+            }[context.eventName] ?? context.eventName;
+            const message = event.comment ?? event.review;
+            const escape = value => String(value ?? "").replace(/[&<>"']/g, char => ({
+              "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+            })[char]);
+            const summary = core.summary.addHeading("PR 事件巡检", 2);
+            summary.addLink(escape(`#${number} ${pr.title}`), escape(pr.url)).addEOL();
+            summary.addTable([
+              [{ data: "项目", header: true }, { data: "结果", header: true }],
+              ["触发事件", escape(`${trigger} · ${event.sender?.login ?? context.actor}`)],
+              ["PR 作者", escape(pr.author?.login ?? "未知")],
+              ["最新提交", escape(pr.headRefOid)],
+              ["审查", escape(pr.reviewDecision ?? "无正式审查结论")],
+              ["未解决线程", `当前 ${active.length}，旧提交 ${outdated}${pr.reviewThreads.pageInfo.hasNextPage ? "（前 100 条）" : ""}`],
+              ["CI", escape(checks?.state ?? "无可见结果")],
+              ["后续处理", next.map(escape).join("<br>")]
+            ]);
+            if (failedChecks.length) {
+              summary.addHeading("需核对的检查", 3);
+              summary.addList(failedChecks.slice(0, 10).map(check => escape(
+                `${check.name ?? check.context} · ${check.conclusion ?? check.state}`
+              )));
+            }
+            const reviewSha = message?.commit_id ?? message?.original_commit_id;
+            if (reviewSha && reviewSha !== pr.headRefOid) {
+              summary.addRaw(`<p>这条审查对应较早提交 <code>${escape(reviewSha)}</code>，请结合最新提交确认。</p>`, true);
+            }
+            if (message?.body?.trim()) {
+              summary.addHeading("本次评论或审查摘录", 3);
+              summary.addRaw(`<pre>${escape(message.body.slice(0, 1500))}</pre>`, true);
+            }
+            await summary.write();
