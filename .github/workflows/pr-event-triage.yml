@@ -8,7 +8,7 @@ on:
         description: 要巡检的 PR 编号
         required: true
         type: number
-  pull_request_target:
+  pull_request:
     types: [opened, reopened, synchronize, ready_for_review, review_requested, closed]
   issue_comment:
     types: [created]
@@ -120,7 +120,7 @@ jobs:
             };
             const trigger = {
               workflow_dispatch: "手动巡检",
-              pull_request_target: labels[event.action],
+              pull_request: labels[event.action],
               issue_comment: "新 PR 评论",
               pull_request_review: `提交审查（${event.review?.state ?? "未知"}）`,
               pull_request_review_comment: "新行内审查评论"
