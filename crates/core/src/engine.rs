@@ -2595,10 +2595,10 @@ impl DiskSink<'_> {
             Kind::Symlink => {
                 let mut target = Vec::new();
                 drive(&mut |chunk| {
-                    let room = (MAX_SYMLINK as usize).saturating_sub(target.len());
-                    if room > 0 {
-                        target.extend_from_slice(&chunk[..chunk.len().min(room)]);
+                    if target.len().saturating_add(chunk.len()) > MAX_SYMLINK as usize {
+                        bail!("symlink target exceeds the {MAX_SYMLINK}-byte limit");
                     }
+                    target.extend_from_slice(chunk);
                     Ok(())
                 })?;
                 let target = PathBuf::from(String::from_utf8(target)?);
@@ -2781,14 +2781,19 @@ impl Sink for VerifySink<'_> {
     ) -> Result<()> {
         let mut read = 0u64;
         let on_bytes = self.on_bytes;
+        let is_file = item.kind == Kind::File;
+        let expected = item.size;
         drive(&mut |chunk| {
             let n = chunk.len() as u64;
-            read += n;
+            read = read.saturating_add(n);
+            if is_file && read > expected {
+                bail!("it is larger than the archive records");
+            }
             on_bytes(n);
             Ok(())
         })
         .with_context(|| format!("'{}'", item.path.display()))?;
-        if item.kind == Kind::File && read != item.size {
+        if is_file && read < expected {
             bail!(
                 "'{}' is shorter than the archive records",
                 item.path.display()
@@ -3438,6 +3443,82 @@ mod tests {
         zip_job.verify(&|_| {}).unwrap();
         let after = zip_job.storage.reads().done.load(Ordering::Relaxed);
         assert!(after > before, "zip verify must read entry data");
+    }
+
+    #[test]
+    fn write_push_rejects_oversized_symlink_target() {
+        let tmp = tempfile::tempdir().unwrap();
+        let stop = AtomicBool::new(false);
+        let pool = BufferPool::new();
+        let mut sink = DiskSink {
+            out: tmp.path(),
+            stop: &stop,
+            on_bytes: &|_| {},
+            buf: PooledBuf::new(&pool),
+            links: Vec::new(),
+            only: None,
+            created_dirs: HashSet::new(),
+        };
+        let item = Item {
+            path: PathBuf::from("link"),
+            size: MAX_SYMLINK + 10,
+            kind: Kind::Symlink,
+            mode: None,
+            mtime: None,
+        };
+        let chunk = vec![b'a'; 40_000];
+        let mut chunks_seen = 0usize;
+        let err = sink
+            .item_push(&item, &mut |push| {
+                chunks_seen += 1;
+                push(&chunk)?;
+                chunks_seen += 1;
+                push(&chunk)?;
+                Ok(())
+            })
+            .unwrap_err();
+        let full = format!("{err:#}");
+        assert!(full.contains("exceeds"), "{full}");
+        assert_eq!(chunks_seen, 2);
+    }
+
+    #[test]
+    fn verify_sink_item_push_distinguishes_shorter_and_larger() {
+        let mut sink = VerifySink {
+            on_bytes: &|_| {},
+            buf: Vec::new(),
+        };
+        let item = Item {
+            path: PathBuf::from("file.bin"),
+            size: 10,
+            kind: Kind::File,
+            mode: None,
+            mtime: None,
+        };
+
+        // Shorter than recorded
+        let err_short = sink
+            .item_push(&item, &mut |push| {
+                push(b"12345")?;
+                Ok(())
+            })
+            .unwrap_err();
+        let short_msg = format!("{err_short:#}");
+        assert!(short_msg.contains("shorter"), "{short_msg}");
+
+        // Larger than recorded: stops early on the overflowing chunk
+        let mut second_called = false;
+        let err_large = sink
+            .item_push(&item, &mut |push| {
+                push(b"01234567890")?;
+                second_called = true;
+                push(b"more")?;
+                Ok(())
+            })
+            .unwrap_err();
+        let large_msg = format!("{err_large:#}");
+        assert!(large_msg.contains("larger"), "{large_msg}");
+        assert!(!second_called, "should stop early when read > item.size");
     }
 }
 

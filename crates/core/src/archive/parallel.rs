@@ -36,6 +36,7 @@ struct Shared<O> {
     ready: BTreeMap<usize, Result<O>>,
     stopped_at: Option<usize>,
     cancelled: bool,
+    panic_err: Option<String>,
 }
 
 struct Inner<O> {
@@ -80,6 +81,7 @@ impl<O: Send + 'static> Prefetch<O> {
                 ready: BTreeMap::new(),
                 stopped_at: None,
                 cancelled: false,
+                panic_err: None,
             }),
             work_cv: Condvar::new(),
             ready_cv: Condvar::new(),
@@ -96,48 +98,58 @@ impl<O: Send + 'static> Prefetch<O> {
             let decode = Arc::clone(&decode);
             let byte_len = Arc::clone(&byte_len);
             handles.push(thread::spawn(move || {
-                let mut scratch = init_scratch();
-                loop {
-                    let idx = {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut scratch = init_scratch();
+                    loop {
+                        let idx = {
+                            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if st.cancelled {
+                                    return;
+                                }
+                                let stop = st.stopped_at.unwrap_or(total);
+                                if st.next_dispatch >= stop {
+                                    return;
+                                }
+                                let is_head = st.next_dispatch == st.next_consume;
+                                let slots_ok = st.in_flight < max_in_flight;
+                                let bytes_ok = is_head || st.buffered_bytes < byte_budget;
+                                if slots_ok && bytes_ok {
+                                    let idx = st.next_dispatch;
+                                    st.next_dispatch += 1;
+                                    st.in_flight += 1;
+                                    break idx;
+                                }
+                                st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+
+                        let res = decode(idx, &mut scratch);
+                        let bytes = res.as_ref().map_or(0, &*byte_len);
+
                         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if st.cancelled {
-                                return;
-                            }
-                            let stop = st.stopped_at.unwrap_or(total);
-                            if st.next_dispatch >= stop {
-                                return;
-                            }
-                            let is_head = st.next_dispatch == st.next_consume;
-                            let slots_ok = st.in_flight < max_in_flight;
-                            let bytes_ok = is_head || st.buffered_bytes < byte_budget;
-                            if slots_ok && bytes_ok {
-                                let idx = st.next_dispatch;
-                                st.next_dispatch += 1;
-                                st.in_flight += 1;
-                                break idx;
-                            }
-                            st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        if st.cancelled {
+                            st.in_flight = st.in_flight.saturating_sub(1);
+                            return;
                         }
-                    };
-
-                    let res = decode(idx, &mut scratch);
-                    let bytes = res.as_ref().map_or(0, &*byte_len);
-
+                        if res.is_err() {
+                            st.stopped_at = Some(st.stopped_at.map_or(idx, |e| e.min(idx)));
+                            inner.work_cv.notify_all();
+                        }
+                        st.buffered_bytes = st.buffered_bytes.saturating_add(bytes);
+                        st.ready.insert(idx, res);
+                        if idx == st.next_consume {
+                            inner.ready_cv.notify_one();
+                        }
+                    }
+                }));
+                if run.is_err() {
                     let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.cancelled {
-                        st.in_flight = st.in_flight.saturating_sub(1);
-                        return;
-                    }
-                    if res.is_err() {
-                        st.stopped_at = Some(st.stopped_at.map_or(idx, |e| e.min(idx)));
-                        inner.work_cv.notify_all();
-                    }
-                    st.buffered_bytes = st.buffered_bytes.saturating_add(bytes);
-                    st.ready.insert(idx, res);
-                    if idx == st.next_consume {
-                        inner.ready_cv.notify_one();
-                    }
+                    st.cancelled = true;
+                    st.panic_err
+                        .get_or_insert_with(|| "parallel worker panicked".to_string());
+                    inner.work_cv.notify_all();
+                    inner.ready_cv.notify_all();
                 }
             }));
         }
@@ -156,13 +168,16 @@ impl<O: Send + 'static> Prefetch<O> {
         ByteLen: Fn(&O) -> usize,
     {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.next_consume >= self.total || st.cancelled {
+        if st.next_consume >= self.total {
             return None;
+        }
+        if st.cancelled {
+            return st.panic_err.take().map(|msg| Err(anyhow::anyhow!("{msg}")));
         }
         let want = st.next_consume;
         while !st.ready.contains_key(&want) {
             if st.cancelled {
-                return None;
+                return st.panic_err.take().map(|msg| Err(anyhow::anyhow!("{msg}")));
             }
             st = self
                 .inner
@@ -257,5 +272,31 @@ mod tests {
         // Because byte_budget is 1024 and max_in_flight is 8, dropping after 1 item
         // should prevent dispatching all 100 items.
         assert!(started.load(Ordering::Relaxed) < 50);
+    }
+
+    #[test]
+    fn worker_panic_does_not_deadlock_recv() {
+        let mut p: Prefetch<Vec<u8>> = Prefetch::spawn(
+            4,
+            2,
+            DEFAULT_BYTE_BUDGET,
+            || (),
+            |idx, _| {
+                if idx == 1 {
+                    panic!("simulated worker panic");
+                }
+                Ok(vec![idx as u8; 8])
+            },
+            Vec::len,
+        );
+        let mut saw_err = false;
+        while let Some(res) = p.recv(Vec::len) {
+            if let Err(e) = res {
+                assert!(e.to_string().contains("panicked"), "{e}");
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(saw_err, "expected worker panic to surface as an error");
     }
 }

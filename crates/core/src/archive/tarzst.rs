@@ -626,7 +626,7 @@ impl ZstdFeed {
                     decode_zstd_frame(
                         &p_storage,
                         &p_frames[idx],
-                        base + idx as u64 + 1,
+                        base.saturating_add(idx as u64).saturating_add(1),
                         max_block_bytes,
                     )
                 },
@@ -654,7 +654,9 @@ impl ZstdFeed {
         build_zstd_decoder(
             &self.storage,
             &self.frames[self.frame],
-            self.base + self.frame as u64 + 1,
+            self.base
+                .saturating_add(self.frame as u64)
+                .saturating_add(1),
         )
     }
 
@@ -666,7 +668,9 @@ impl ZstdFeed {
             decoder.finish_frame().with_context(|| {
                 format!(
                     "the archive's zstd frame {} is damaged or fails its checksum",
-                    self.base + self.frame as u64 + 1
+                    self.base
+                        .saturating_add(self.frame as u64)
+                        .saturating_add(1)
                 )
             })?;
         }
@@ -700,7 +704,9 @@ impl ZstdFeed {
                 .with_context(|| {
                     format!(
                         "decoding zstd frame {}; the archive is damaged",
-                        self.base + self.frame as u64 + 1
+                        self.base
+                            .saturating_add(self.frame as u64)
+                            .saturating_add(1)
                     )
                 })?;
             if n == 0 {
@@ -727,7 +733,9 @@ impl ZstdFeed {
                 .with_context(|| {
                     format!(
                         "reading the end of zstd frame {}; the archive is damaged",
-                        self.base + self.frame as u64 + 1
+                        self.base
+                            .saturating_add(self.frame as u64)
+                            .saturating_add(1)
                     )
                 })?;
             if more == 0 {
@@ -821,7 +829,7 @@ impl Feed for ZstdFeed {
                 member_crc: 0,
                 member_len: 0,
                 window: Vec::new(),
-                block: self.base + self.frame as u64,
+                block: self.base.saturating_add(self.frame as u64),
                 level: None,
                 combined_crc: None,
                 tar_pos,

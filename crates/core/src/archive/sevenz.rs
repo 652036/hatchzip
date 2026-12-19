@@ -782,8 +782,8 @@ fn parse_streams_info<'a>(cur: &mut SliceReader<'a>) -> Result<RawStreamsInfo<'a
             let num_digests: usize = folders
                 .iter()
                 .filter(|f| f.num_substreams != 1 || !f.has_crc)
-                .map(|f| f.num_substreams)
-                .sum();
+                .try_fold(0usize, |acc, f| acc.checked_add(f.num_substreams))
+                .ok_or_else(inconsistent)?;
             let defined = cur.read_all_or_bits(num_digests)?;
             let mut idx = 0;
             for folder in &mut folders {
@@ -820,10 +820,14 @@ fn parse_streams_info<'a>(cur: &mut SliceReader<'a>) -> Result<RawStreamsInfo<'a
     })
 }
 
+/// Upper bound on raw/encoded 7z header buffers allocated by the direct
+/// header rewriter; larger headers fall back to `rebuild_header_fallback`.
+const MAX_DIRECT_HEADER_BYTES: usize = 64 * 1024 * 1024;
+
 /// Reads and CRC-verifies the original 7z header bytes from `reader`,
 /// decoding single-block COPY/LZMA/LZMA2 `K_ENCODED_HEADER` headers directly.
-/// Returns `Ok(None)` when the header uses an uncommon coder that should fall
-/// back to `ArchiveWriter`.
+/// Returns `Ok(None)` when the header uses an uncommon coder or exceeds
+/// `MAX_DIRECT_HEADER_BYTES` so callers fall back to `ArchiveWriter`.
 fn read_raw_header(reader: &mut Reader) -> Result<Option<Vec<u8>>> {
     let mut start = [0u8; SIGNATURE_HEADER_SIZE as usize];
     reader.seek(SeekFrom::Start(0))?;
@@ -841,7 +845,10 @@ fn read_raw_header(reader: &mut Reader) -> Result<Option<Vec<u8>>> {
     let header_pos = SIGNATURE_HEADER_SIZE
         .checked_add(next_offset)
         .ok_or_else(inconsistent)?;
-    let header_len = usize::try_from(next_size).map_err(|_| inconsistent())?;
+    let header_len = match usize::try_from(next_size) {
+        Ok(n) if n <= MAX_DIRECT_HEADER_BYTES => n,
+        _ => return Ok(None),
+    };
     let mut header_bytes = vec![0u8; header_len];
     reader.seek(SeekFrom::Start(header_pos))?;
     reader.read_exact(&mut header_bytes)?;
@@ -877,8 +884,14 @@ fn decode_encoded_header(reader: &mut Reader, info_bytes: &[u8]) -> Result<Optio
         return Ok(None);
     };
     let unpack_size = *folder.unpack_sizes.first().ok_or_else(inconsistent)?;
-    let unpack_len = usize::try_from(unpack_size).map_err(|_| inconsistent())?;
-    let pack_len = usize::try_from(info.pack_sizes[0]).map_err(|_| inconsistent())?;
+    let unpack_len = match usize::try_from(unpack_size) {
+        Ok(n) if n <= MAX_DIRECT_HEADER_BYTES => n,
+        _ => return Ok(None),
+    };
+    let pack_len = match usize::try_from(info.pack_sizes[0]) {
+        Ok(n) if n <= MAX_DIRECT_HEADER_BYTES => n,
+        _ => return Ok(None),
+    };
     let pack_at = SIGNATURE_HEADER_SIZE
         .checked_add(info.pack_pos)
         .ok_or_else(inconsistent)?;
@@ -1680,5 +1693,35 @@ mod tests {
             .map(|(n, d)| (n.as_str(), d.as_slice()))
             .collect();
         verify_restored_7z(&bytes, keep, &header, &start, &expected_refs);
+    }
+
+    #[test]
+    fn parse_streams_info_rejects_overflowing_num_digests() {
+        // Craft a minimal StreamsInfo with two folders whose num_substreams
+        // sum overflows usize, followed by K_CRC.
+        let mut raw = Vec::new();
+        raw.push(K_UNPACK_INFO);
+        raw.push(K_FOLDER);
+        write_u64_var(&mut raw, 2); // 2 folders
+        raw.push(0); // external = 0
+        for _ in 0..2 {
+            write_u64_var(&mut raw, 1); // 1 coder
+            raw.push(1); // flags: id_size=1, simple, no props
+            raw.push(0x00); // COPY
+        }
+        raw.push(K_CODERS_UNPACK_SIZE);
+        write_u64_var(&mut raw, 0);
+        write_u64_var(&mut raw, 0);
+        raw.push(K_END);
+
+        raw.push(K_SUB_STREAMS_INFO);
+        raw.push(K_NUM_UNPACK_STREAM);
+        write_u64_var(&mut raw, usize::MAX as u64);
+        write_u64_var(&mut raw, 1);
+        raw.push(K_CRC);
+        raw.push(0); // all_are_defined = 0
+
+        let mut cur = SliceReader::new(&raw);
+        assert!(parse_streams_info(&mut cur).is_err());
     }
 }
