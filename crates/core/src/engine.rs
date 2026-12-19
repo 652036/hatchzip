@@ -1787,7 +1787,7 @@ impl Run<'_> {
                     f.finish()
                         .with_context(|| format!("extracting '{}'", path.display()))?;
                     dirs.extend(parent);
-                    since_point += pad;
+                    since_point = since_point.saturating_add(pad);
                     left = left.saturating_sub(pad);
                 }
                 Event::Point => {

@@ -594,7 +594,12 @@ pub(super) fn resumed_state(s: &StreamPoint, written: u64) -> Result<(State, Opt
             let safe = safe_path(&path.to_string_lossy()).as_ref() == Some(path);
             let span = size.checked_next_multiple_of(512);
             let valid_span = span.is_some_and(|sp| data_start.checked_add(sp).is_some());
-            if done != Some(written) || written > *size || !safe || !valid_span {
+            if done != Some(written)
+                || written > *size
+                || !safe
+                || !valid_span
+                || size.checked_next_multiple_of(4096).is_none()
+            {
                 bail!(
                     "the journal's resume point is inconsistent; the archive will not be modified"
                 );
@@ -990,6 +995,48 @@ mod tests {
     }
 
     #[test]
+    fn resumed_file_size_overflowing_4096_rounding_returns_error() {
+        let overflow_size = u64::MAX - 511;
+        let point = StreamPoint {
+            kind: CodecKind::Gzip,
+            member_start: true,
+            member_crc: 0,
+            member_len: 0,
+            window: Vec::new(),
+            block: 0,
+            level: None,
+            combined_crc: None,
+            tar_pos: overflow_size,
+            at: TarAt::File {
+                path: PathBuf::from("huge.bin"),
+                size: overflow_size,
+                mode: None,
+                mtime: None,
+                data_start: 0,
+            },
+        };
+        let err = match resumed_state(&point, overflow_size) {
+            Ok(_) => panic!("expected error for size = u64::MAX - 511"),
+            Err(e) => e,
+        };
+        assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
+
+        let max_valid = u64::MAX - 4095;
+        let valid_point = StreamPoint {
+            tar_pos: max_valid,
+            at: TarAt::File {
+                path: PathBuf::from("max_aligned.bin"),
+                size: max_valid,
+                mode: None,
+                mtime: None,
+                data_start: 0,
+            },
+            ..point
+        };
+        assert!(resumed_state(&valid_point, max_valid).is_ok());
+    }
+
+    #[test]
     fn tar_stream_point_checks_data_start_underflow() {
         let mut stream = TarStream::new(SliceFeed { data: &[], pos: 0 }, None).unwrap();
         stream.tar_pos = 100;
@@ -1038,9 +1085,9 @@ mod tests {
                 .unwrap();
             assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
         }
-        // Largest valid multiple of 512, but `data_start + span` overflows.
-        let max_aligned = u64::MAX - 511;
-        assert!(resumed_state(&point_with(512, file(max_aligned, 512)), 0).is_err());
+        // Largest valid multiple of 4096 (and 512), but `data_start + span` overflows.
+        let max_aligned = u64::MAX - 4095;
+        assert!(resumed_state(&point_with(4096, file(max_aligned, 4096)), 0).is_err());
         // With `data_start = 0`, `span` fits and `pad == 0`.
         assert!(resumed_state(&point_with(0, file(max_aligned, 0)), 0).is_ok());
 

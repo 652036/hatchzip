@@ -385,13 +385,13 @@ fn scan(
                     .unwrap_or(from_byte)
                     .saturating_sub(from_byte);
                 p.lead = p.lead.max(out as i128 - consumed as i128);
-                p.gap = p.gap.max(out - last);
+                p.gap = p.gap.max(out.saturating_sub(last));
                 last = out;
             }
             Event::End => break,
         }
     }
-    p.gap = p.gap.max(out - last);
+    p.gap = p.gap.max(out.saturating_sub(last));
     p.files = out;
     tar::size_links(&mut items);
     p.links = items
