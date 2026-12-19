@@ -184,7 +184,7 @@ impl Parsed {
             None => self.encrypted_headers = Some(encrypted),
             Some(first) if first != encrypted => bail!(
                 "volume {} {} encrypted file names, and the first volume {}",
-                v + 1,
+                v.saturating_add(1),
                 if encrypted { "has" } else { "does not have" },
                 if first { "does" } else { "does not" }
             ),
@@ -437,7 +437,7 @@ fn files(headers: &[Header], resuming: bool) -> Result<Vec<File>> {
                 bail!(
                     "volume {} starts with the rest of '{}', but the volume before it does not \
                      end with its start",
-                    h.volume + 1,
+                    h.volume.saturating_add(1),
                     h.name
                 );
             };
@@ -697,8 +697,8 @@ fn parse5(vol: &mut Volume, v: usize, password: Option<&str>, out: &mut Parsed) 
                     if number != v as u64 {
                         bail!(
                             "this is volume {} of its set, found in position {}",
-                            number + 1,
-                            v + 1
+                            u128::from(number) + 1,
+                            v.saturating_add(1)
                         );
                     }
                 }
@@ -2024,5 +2024,37 @@ mod tests {
         let long = "p".repeat(300);
         assert_eq!(rar_password(&long).len(), MAX_PASSWORD - 1);
         assert_eq!(rar_password("short"), "short");
+    }
+
+    #[test]
+    fn rar5_volume_number_u64_max_reports_error_without_overflow() {
+        // 26-byte RAR5 archive: 8-byte signature + main header with
+        // archive_flags = 2 (volume number present) and 10-byte vint u64::MAX.
+        let mut block = vec![
+            13, // header size
+            1,  // header kind = main archive
+            0,  // header flags
+            2,  // archive flags = volume number present
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+        ];
+        let crc = crc32fast::hash(&block);
+        let mut rar = Vec::with_capacity(26);
+        rar.extend_from_slice(SIG5);
+        rar.extend_from_slice(&crc.to_le_bytes());
+        rar.append(&mut block);
+        assert_eq!(rar.len(), 26);
+
+        let path =
+            std::env::temp_dir().join(format!("hatchzip-rar5-vol-max-{}.rar", std::process::id()));
+        std::fs::write(&path, &rar).unwrap();
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let err = match open(&storage, false, None) {
+            Ok(_) => panic!("expected error for volume number u64::MAX"),
+            Err(e) => e,
+        };
+        let _ = std::fs::remove_file(&path);
+        let msg = format!("{err:#}");
+        assert!(msg.contains("18446744073709551616"), "{msg}");
+        assert!(!msg.contains("volume 0"), "{msg}");
     }
 }

@@ -364,21 +364,24 @@ fn scan(solid: &dyn SolidStream, from: Option<&Resume>) -> Result<(Vec<Item>, Pr
                 }
                 items.push(item);
             }
-            Event::Data(d) => out += d.len() as u64,
-            Event::FileEnd => out += size.next_multiple_of(4096) - size,
+            Event::Data(d) => out = out.saturating_add(d.len() as u64),
+            Event::FileEnd => {
+                let pad = size.checked_next_multiple_of(4096).unwrap_or(u64::MAX) - size;
+                out = out.saturating_add(pad);
+            }
             Event::Point => {
                 let consumed = w
                     .point_byte()
                     .unwrap_or(from_byte)
                     .saturating_sub(from_byte);
                 p.lead = p.lead.max(out as i128 - consumed as i128);
-                p.gap = p.gap.max(out - last);
+                p.gap = p.gap.max(out.saturating_sub(last));
                 last = out;
             }
             Event::End => break,
         }
     }
-    p.gap = p.gap.max(out - last);
+    p.gap = p.gap.max(out.saturating_sub(last));
     p.files = out;
     tar::size_links(&mut items);
     p.links = items
