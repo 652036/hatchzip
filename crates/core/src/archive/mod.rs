@@ -309,21 +309,84 @@ pub struct NewIndex {
     pub new_last: bool,
 }
 
-/// Maximum number of entries accepted during an archive scan or build,
-/// keeping in-memory metadata tables bounded on crafted archives.
-pub(crate) const MAX_SCAN_ENTRIES: usize = 100_000;
+/// Default maximum number of entries accepted during an archive scan or build,
+/// keeping in-memory metadata tables bounded on crafted archives while still
+/// accommodating large legitimate trees (override with
+/// `HATCHZIP_MAX_SCAN_ENTRIES`, or `0` to disable).
+pub(crate) const MAX_SCAN_ENTRIES: usize = 2_000_000;
 
 /// Base decompressed byte floor allowed during `archive::scan` before
-/// amplification-ratio checks apply, so small archives with highly
-/// compressible payloads (such as test fixtures of zeros) still pass.
-const MAX_SCAN_BASE_BYTES: u64 = 512 * 1024 * 1024;
+/// amplification-ratio checks apply, so small-to-medium archives with highly
+/// compressible payloads (such as sparse disk images or zero-filled test
+/// fixtures) still pass.
+const MAX_SCAN_BASE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 
-/// Maximum decompressed-to-compressed ratio allowed during `archive::scan`
-/// above `MAX_SCAN_BASE_BYTES`.
-const MAX_SCAN_RATIO: u64 = 10_000;
+/// Default maximum decompressed-to-compressed ratio allowed during
+/// `archive::scan` above `MAX_SCAN_BASE_BYTES` (override with
+/// `HATCHZIP_MAX_SCAN_RATIO`, or `0` to disable).
+const MAX_SCAN_RATIO: u64 = 100_000;
 
-/// Hard ceiling on total decompressed bytes scanned in one pass.
-const MAX_SCAN_BYTES: u64 = 1 << 40;
+/// Default hard ceiling on total decompressed bytes scanned in one pass
+/// (override with `HATCHZIP_MAX_SCAN_BYTES`, or `0` to disable).
+const MAX_SCAN_BYTES: u64 = 4 << 40;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScanLimits {
+    /// Maximum number of entries (`None` means unlimited).
+    pub(crate) max_entries: Option<usize>,
+    /// Base decompressed byte floor before `max_ratio` applies.
+    pub(crate) max_base_bytes: u64,
+    /// Maximum decompressed-to-compressed ratio above `max_base_bytes`
+    /// (`None` means no ratio cap).
+    pub(crate) max_ratio: Option<u64>,
+    /// Hard ceiling on total decompressed bytes scanned (`None` means unlimited).
+    pub(crate) max_bytes: Option<u64>,
+}
+
+impl Default for ScanLimits {
+    fn default() -> Self {
+        Self {
+            max_entries: Some(MAX_SCAN_ENTRIES),
+            max_base_bytes: MAX_SCAN_BASE_BYTES,
+            max_ratio: Some(MAX_SCAN_RATIO),
+            max_bytes: Some(MAX_SCAN_BYTES),
+        }
+    }
+}
+
+impl ScanLimits {
+    pub(crate) fn from_env() -> Self {
+        let mut limits = Self::default();
+        if let Some(v) = parse_env_limit::<usize>("HATCHZIP_MAX_SCAN_ENTRIES") {
+            limits.max_entries = (v > 0).then_some(v);
+        }
+        if let Some(v) = parse_env_limit::<u64>("HATCHZIP_MAX_SCAN_RATIO") {
+            limits.max_ratio = (v > 0).then_some(v);
+        }
+        if let Some(v) = parse_env_limit::<u64>("HATCHZIP_MAX_SCAN_BYTES") {
+            limits.max_bytes = (v > 0).then_some(v);
+        }
+        limits
+    }
+
+    fn byte_limit(&self, compressed_len: u64) -> Option<u64> {
+        let by_ratio = self.max_ratio.map(|ratio| {
+            compressed_len
+                .saturating_mul(ratio)
+                .max(self.max_base_bytes)
+        });
+        match (by_ratio, self.max_bytes) {
+            (Some(r), Some(hard)) => Some(r.min(hard)),
+            (Some(r), None) => Some(r),
+            (None, Some(hard)) => Some(hard),
+            (None, None) => None,
+        }
+    }
+}
+
+fn parse_env_limit<T: std::str::FromStr>(name: &str) -> Option<T> {
+    std::env::var(name).ok()?.trim().parse().ok()
+}
 
 /// Lists the entries of a [`SolidStream`]'s walk from `from` once to the
 /// end, and measures how the output runs ahead of the decoded bytes, which
@@ -335,10 +398,17 @@ fn scan(
     from: Option<&Resume>,
     compressed_len: u64,
 ) -> Result<(Vec<Item>, Profile)> {
+    scan_with_limits(solid, from, compressed_len, ScanLimits::from_env())
+}
+
+fn scan_with_limits(
+    solid: &dyn SolidStream,
+    from: Option<&Resume>,
+    compressed_len: u64,
+    limits: ScanLimits,
+) -> Result<(Vec<Item>, Profile)> {
     let from_byte = from.map_or(0, |r| r.bit / 8);
-    let max_bytes = compressed_len
-        .saturating_mul(MAX_SCAN_RATIO)
-        .clamp(MAX_SCAN_BASE_BYTES, MAX_SCAN_BYTES);
+    let max_bytes = limits.byte_limit(compressed_len);
     let mut w = solid.walk(from)?;
     let mut items = Vec::new();
     let mut p = Profile::default();
@@ -346,17 +416,21 @@ fn scan(
     loop {
         match w.next(usize::MAX)? {
             Event::Entry { item, .. } => {
-                if items.len() >= MAX_SCAN_ENTRIES {
+                if let Some(max_entries) = limits.max_entries
+                    && items.len() >= max_entries
+                {
                     bail!(
-                        "this archive contains more than {MAX_SCAN_ENTRIES} entries, which \
-                         exceeds the scan limit; extraction refused"
+                        "this archive contains more than {max_entries} entries, which \
+                         exceeds the scan limit (set HATCHZIP_MAX_SCAN_ENTRIES to raise \
+                         or 0 to disable); extraction refused"
                     );
                 }
                 scanned = scanned.saturating_add(512);
-                if scanned > max_bytes {
+                if max_bytes.is_some_and(|limit| scanned > limit) {
                     bail!(
-                        "this compressed tar expands beyond the safe scan limit; extraction \
-                         refused"
+                        "this compressed tar expands beyond the safe scan limit (set \
+                         HATCHZIP_MAX_SCAN_RATIO or HATCHZIP_MAX_SCAN_BYTES to raise or \
+                         0 to disable); extraction refused"
                     );
                 }
                 if item.kind == Kind::File {
@@ -367,10 +441,11 @@ fn scan(
             Event::Data(d) => {
                 let n = d.len() as u64;
                 scanned = scanned.saturating_add(n);
-                if scanned > max_bytes {
+                if max_bytes.is_some_and(|limit| scanned > limit) {
                     bail!(
-                        "this compressed tar expands beyond the safe scan limit; extraction \
-                         refused"
+                        "this compressed tar expands beyond the safe scan limit (set \
+                         HATCHZIP_MAX_SCAN_RATIO or HATCHZIP_MAX_SCAN_BYTES to raise or \
+                         0 to disable); extraction refused"
                     );
                 }
                 out = out.saturating_add(n);
@@ -935,23 +1010,56 @@ mod scan_tests {
 
     #[test]
     fn scan_refuses_archives_exceeding_entry_limit() {
+        let limits = ScanLimits {
+            max_entries: Some(128),
+            ..ScanLimits::default()
+        };
         let stream = ManyEntries {
             profile: Profile::default(),
-            count: MAX_SCAN_ENTRIES + 1,
+            count: 129,
         };
-        let err = scan(&stream, None, 1024).err().unwrap();
+        let err = scan_with_limits(&stream, None, 1024, limits).err().unwrap();
         assert!(format!("{err:#}").contains("scan limit"), "{err:#}");
+
+        // Disabling the entry limit allows the same stream to scan cleanly.
+        let unlimited = ScanLimits {
+            max_entries: None,
+            ..limits
+        };
+        let (items, _) = scan_with_limits(&stream, None, 1024, unlimited).unwrap();
+        assert_eq!(items.len(), 129);
     }
 
     #[test]
     fn scan_refuses_streams_exceeding_decompressed_byte_limit() {
-        // 513 MiB of decompressed data from a 1 KiB compressed stream exceeds
-        // both `MAX_SCAN_BASE_BYTES` (512 MiB) and `1024 * MAX_SCAN_RATIO`.
+        // 17 MiB of decompressed data from a 1 KiB compressed stream exceeds
+        // both a 16 MiB base floor and `1024 * 1000`.
+        let limits = ScanLimits {
+            max_base_bytes: 16 * 1024 * 1024,
+            max_ratio: Some(1_000),
+            max_bytes: Some(64 * 1024 * 1024),
+            ..ScanLimits::default()
+        };
         let stream = BombStream {
             profile: Profile::default(),
-            chunks: 513,
+            chunks: 17,
         };
-        let err = scan(&stream, None, 1024).err().unwrap();
+        let err = scan_with_limits(&stream, None, 1024, limits).err().unwrap();
         assert!(format!("{err:#}").contains("safe scan limit"), "{err:#}");
+
+        // Disabling the ratio cap allows high-ratio streams within the hard byte cap.
+        let no_ratio = ScanLimits {
+            max_ratio: None,
+            ..limits
+        };
+        assert!(scan_with_limits(&stream, None, 1024, no_ratio).is_ok());
+    }
+
+    #[test]
+    fn default_scan_limits_allow_large_legitimate_archives() {
+        let defaults = ScanLimits::default();
+        assert!(defaults.max_entries.unwrap() >= 1_000_000);
+        // 1 MiB compressed `.tar.xz` sparse image can expand well past 512 MiB.
+        assert!(defaults.byte_limit(1 << 20).unwrap() >= 64u64 << 30);
     }
 }

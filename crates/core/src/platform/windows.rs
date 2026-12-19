@@ -214,12 +214,38 @@ pub fn apply_mode(_file: &File, _mode: Option<u32>) -> io::Result<()> {
 
 /// Windows symlinks need admin rights or developer mode, so the target is
 /// stored in a small text file instead, the way Git does it. Unlink any
-/// existing entry first and create with `FILE_FLAG_OPEN_REPARSE_POINT` so a
-/// pre-existing symlink or reparse point is never followed.
+/// existing non-directory entry or directory reparse point first and create
+/// with `FILE_FLAG_OPEN_REPARSE_POINT` so a pre-existing symlink or reparse
+/// point is never followed. Real directories are refused.
 pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
     use std::io::Write;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
     match fs::symlink_metadata(link) {
-        Ok(_) => fs::remove_file(link)?,
+        Ok(meta) => {
+            let attrs = meta.file_attributes();
+            let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let is_reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            if is_dir && !is_reparse {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "a folder already exists at this location",
+                ));
+            }
+            let remove = if is_dir {
+                fs::remove_dir(link)
+            } else {
+                fs::remove_file(link)
+            };
+            match remove {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
@@ -589,6 +615,26 @@ mod tests {
             super::create_symlink(&sym, std::path::Path::new("target-c")).unwrap();
             assert_eq!(fs::read_to_string(&canary).unwrap(), "untouched");
             assert_eq!(fs::read_to_string(&sym).unwrap(), "target-c");
+        }
+
+        // A real directory must be refused without removing it.
+        let real_dir = dir.join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let err = super::create_symlink(&real_dir, std::path::Path::new("target-d")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+        assert!(real_dir.is_dir());
+
+        // Replacing an existing directory symlink must remove the reparse point
+        // with `remove_dir` without touching the target directory's contents.
+        let target_dir = dir.join("target-dir");
+        fs::create_dir(&target_dir).unwrap();
+        let inside = target_dir.join("keep.txt");
+        fs::write(&inside, "intact").unwrap();
+        let dir_sym = dir.join("dir-sym");
+        if std::os::windows::fs::symlink_dir(&target_dir, &dir_sym).is_ok() {
+            super::create_symlink(&dir_sym, std::path::Path::new("target-e")).unwrap();
+            assert_eq!(fs::read_to_string(&inside).unwrap(), "intact");
+            assert_eq!(fs::read_to_string(&dir_sym).unwrap(), "target-e");
         }
 
         let _ = fs::remove_dir_all(&dir);

@@ -1078,8 +1078,8 @@ mod tests {
             data_start,
         };
 
-        // Sizes that overflow `checked_next_multiple_of(512)`.
-        for size in [u64::MAX, u64::MAX - 510] {
+        // Sizes that overflow `checked_next_multiple_of(4096)` (or `512`).
+        for size in [u64::MAX, u64::MAX - 510, u64::MAX - 511] {
             let err = resumed_state(&point_with(512, file(size, 512)), 0)
                 .err()
                 .unwrap();
