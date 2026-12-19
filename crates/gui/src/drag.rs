@@ -374,14 +374,7 @@ fn move_entry(from: &Path, dest: &Path) -> io::Result<()> {
 #[allow(dead_code)]
 fn copy_and_remove(from: &Path, dest: &Path) -> io::Result<()> {
     let meta = fs::symlink_metadata(from)?;
-    if let Err(e) = copy_recursive(from, dest, &meta) {
-        let _ = if meta.is_dir() {
-            fs::remove_dir_all(dest)
-        } else {
-            fs::remove_file(dest)
-        };
-        return Err(e);
-    }
+    copy_recursive(from, dest, &meta)?;
     if meta.is_dir() {
         fs::remove_dir_all(from)
     } else {
@@ -391,21 +384,64 @@ fn copy_and_remove(from: &Path, dest: &Path) -> io::Result<()> {
 
 #[allow(dead_code)]
 fn copy_recursive(from: &Path, dest: &Path, meta: &fs::Metadata) -> io::Result<()> {
-    if meta.is_dir() {
+    if meta.file_type().is_symlink() {
+        copy_symlink(from, dest)
+    } else if meta.is_dir() {
         fs::create_dir(dest)?;
-        for entry in fs::read_dir(from)? {
-            let entry = entry?;
-            let child_from = entry.path();
-            let child_dest = dest.join(entry.file_name());
-            let child_meta = fs::symlink_metadata(&child_from)?;
-            copy_recursive(&child_from, &child_dest, &child_meta)?;
+        let res = (|| -> io::Result<()> {
+            for entry in fs::read_dir(from)? {
+                let entry = entry?;
+                let child_from = entry.path();
+                let child_dest = dest.join(entry.file_name());
+                let child_meta = fs::symlink_metadata(&child_from)?;
+                copy_recursive(&child_from, &child_dest, &child_meta)?;
+            }
+            let _ = fs::set_permissions(dest, meta.permissions());
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_dir_all(dest);
+            return Err(e);
         }
-        let _ = fs::set_permissions(dest, meta.permissions());
         Ok(())
     } else {
-        fs::copy(from, dest)?;
+        let mut src = fs::File::open(from)?;
+        let mut dst = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)?;
+        if let Err(e) = io::copy(&mut src, &mut dst) {
+            drop(dst);
+            let _ = fs::remove_file(dest);
+            return Err(e);
+        }
+        let _ = dst.set_permissions(meta.permissions());
         Ok(())
     }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn copy_symlink(from: &Path, dest: &Path) -> io::Result<()> {
+    let target = fs::read_link(from)?;
+    std::os::unix::fs::symlink(&target, dest)
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn copy_symlink(from: &Path, dest: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let target = fs::read_link(from)?;
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    if let Err(e) = dst.write_all(target.to_string_lossy().as_bytes()) {
+        drop(dst);
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    Ok(())
 }
 
 impl Drop for PromiseBatch {
@@ -808,5 +844,73 @@ mod tests {
         assert!(!src_dir.exists());
         assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"alpha");
         assert_eq!(fs::read(dst_dir.join("nested/b.txt")).unwrap(), b"beta");
+    }
+
+    #[test]
+    fn copy_and_remove_preserves_preexisting_dest_on_race() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Racing pre-existing file must not be overwritten or deleted.
+        let src_file = dir.path().join("src.txt");
+        let dst_file = dir.path().join("existing.txt");
+        fs::write(&src_file, b"new").unwrap();
+        fs::write(&dst_file, b"keep-file").unwrap();
+        let err = copy_and_remove(&src_file, &dst_file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst_file).unwrap(), b"keep-file");
+        assert!(src_file.exists());
+
+        // Racing pre-existing directory must not be deleted.
+        let src_dir = dir.path().join("src_dir");
+        fs::create_dir(&src_dir).unwrap();
+        fs::write(src_dir.join("new.txt"), b"new").unwrap();
+        let dst_dir = dir.path().join("existing_dir");
+        fs::create_dir(&dst_dir).unwrap();
+        fs::write(dst_dir.join("keep.txt"), b"keep-dir").unwrap();
+        let err = copy_and_remove(&src_dir, &dst_dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dst_dir.join("keep.txt")).unwrap(), b"keep-dir");
+        assert!(src_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_and_remove_recreates_symlinks_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_file = dir.path().join("target.txt");
+        fs::write(&target_file, b"target-data").unwrap();
+        let target_dir = dir.path().join("target_dir");
+        fs::create_dir(&target_dir).unwrap();
+
+        let src_dir = dir.path().join("src_links");
+        fs::create_dir(&src_dir).unwrap();
+        std::os::unix::fs::symlink(&target_file, src_dir.join("file_link")).unwrap();
+        std::os::unix::fs::symlink(&target_dir, src_dir.join("dir_link")).unwrap();
+        std::os::unix::fs::symlink("missing/target", src_dir.join("broken_link")).unwrap();
+
+        let dst_dir = dir.path().join("dst_links");
+        copy_and_remove(&src_dir, &dst_dir).unwrap();
+        assert!(!src_dir.exists());
+
+        for (name, expected_target) in [
+            ("file_link", target_file.as_path()),
+            ("dir_link", target_dir.as_path()),
+            ("broken_link", Path::new("missing/target")),
+        ] {
+            let p = dst_dir.join(name);
+            let meta = fs::symlink_metadata(&p).unwrap();
+            assert!(meta.file_type().is_symlink(), "{name} must stay a symlink");
+            assert_eq!(fs::read_link(&p).unwrap(), expected_target);
+        }
+
+        // Racing pre-existing destination for a symlink must not be deleted.
+        let src_link = dir.path().join("one_link");
+        std::os::unix::fs::symlink(&target_file, &src_link).unwrap();
+        let existing = dir.path().join("existing_for_link");
+        fs::write(&existing, b"keep-me").unwrap();
+        let err = copy_and_remove(&src_link, &existing).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+        assert!(fs::symlink_metadata(&src_link).is_ok());
     }
 }
