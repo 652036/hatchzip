@@ -144,7 +144,15 @@ fn reach(
     out: &Path,
     cache: &mut HashMap<PathBuf, PathState>,
 ) -> Result<Option<PathBuf>> {
-    for p in f.path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
+    // Check shallowest ancestor first so a symlink ancestor is refused even
+    // when a deeper component does not resolve through it.
+    let mut ancestors: Vec<&Path> = f
+        .path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    ancestors.reverse();
+    for p in ancestors {
         let state = if let Some(&s) = cache.get(p) {
             s
         } else {
@@ -262,17 +270,19 @@ mod tests {
         let target = dir.path().join("elsewhere");
         fs::create_dir_all(target.join("sub")).unwrap();
         let link = out.join("via");
-        if platform::create_symlink(&link, &target).is_ok() {
-            let err = apply(
-                &[Folder {
-                    path: PathBuf::from("via/sub"),
-                    mode: None,
-                    mtime: Some(t),
-                }],
-                out,
-            )
-            .unwrap_err();
-            assert!(format!("{err:#}").contains("is a link"));
+        if platform::create_dir_symlink(&link, &target).is_ok() {
+            for rel in ["via/sub", "via/missing"] {
+                let err = apply(
+                    &[Folder {
+                        path: PathBuf::from(rel),
+                        mode: None,
+                        mtime: Some(t),
+                    }],
+                    out,
+                )
+                .unwrap_err();
+                assert!(format!("{err:#}").contains("is a link"), "{rel}: {err:#}");
+            }
         }
     }
 }
