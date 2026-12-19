@@ -158,7 +158,7 @@ define_class!(
             let written = match url.to_file_path() {
                 Some(dest) => promise.batch.write(&promise.entry, &dest),
                 None => {
-                    promise.batch.skip_one();
+                    promise.batch.skip_one(&promise.entry);
                     Err(anyhow::anyhow!(
                         "{} was dropped somewhere that is not a folder",
                         promise.name

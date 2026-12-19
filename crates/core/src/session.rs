@@ -307,7 +307,9 @@ pub fn promote_for_extract(
     if !can_reuse_for_test(&job, primary, paths) {
         return Ok(None);
     }
-    job.storage.upgrade_writable()?;
+    if !job.storage.upgrade_writable()? {
+        return Ok(None);
+    }
     // Re-check after acquiring the exclusive lock so a modification between
     // the initial check and lock acquisition falls back to a fresh open.
     if paths.exists() || !job.storage.matches_disk() {

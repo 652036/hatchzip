@@ -448,6 +448,33 @@ pub fn local_time(
     )
 }
 
+/// Platform file identity (volume serial + file index on Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+pub fn file_id_of(file: &File) -> io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+pub fn file_id(path: &Path) -> io::Result<FileId> {
+    file_id_of(&File::open(path)?)
+}
+
 /// How many names the file has on its filesystem.
 pub fn link_count(path: &Path) -> io::Result<u64> {
     use std::os::windows::io::AsRawHandle;
