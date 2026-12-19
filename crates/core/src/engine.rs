@@ -447,6 +447,20 @@ impl Job {
     }
 
     fn build(storage: Arc<Storage>, opened: archive::Opened, top: u64) -> Result<Self> {
+        Self::build_with_limits(
+            storage,
+            opened,
+            top,
+            archive::ScanLimits::from_env().max_entries,
+        )
+    }
+
+    fn build_with_limits(
+        storage: Arc<Storage>,
+        opened: archive::Opened,
+        top: u64,
+        max_entries: Option<usize>,
+    ) -> Result<Self> {
         let mut units = opened.units;
         // Units from `top` up were extracted by an earlier run. Ones that
         // start at or past the end of the file never existed, and dropping
@@ -474,11 +488,13 @@ impl Job {
         let mut total = Some(0u64);
         for item in units.iter().flat_map(|u| &u.items) {
             count += 1;
-            if count > archive::MAX_SCAN_ENTRIES {
+            if let Some(limit) = max_entries
+                && count > limit
+            {
                 return Err(archive::Damaged(anyhow!(
-                    "this archive contains more than {} entries, which exceeds the supported \
-                     limit. Nothing was modified",
-                    archive::MAX_SCAN_ENTRIES
+                    "this archive contains more than {limit} entries, which exceeds the supported \
+                     limit (set HATCHZIP_MAX_SCAN_ENTRIES to raise or 0 to disable). Nothing was \
+                     modified"
                 ))
                 .into());
             }
@@ -2951,25 +2967,30 @@ mod tests {
     #[test]
     fn too_many_entries_are_refused() {
         let (dir, storage) = storage("too-many-entries");
-        let items: Vec<Item> = (0..=archive::MAX_SCAN_ENTRIES)
-            .map(|i| Item {
-                path: PathBuf::from(format!("f{i}")),
-                size: 0,
-                kind: Kind::File,
-                mode: None,
-                mtime: None,
-            })
-            .collect();
-        let unit = Unit {
+        let make_unit = || Unit {
             start: 0,
             key: 0,
-            items,
+            items: (0..=128)
+                .map(|i| Item {
+                    path: PathBuf::from(format!("f{i}")),
+                    size: 0,
+                    kind: Kind::File,
+                    mode: None,
+                    mtime: None,
+                })
+                .collect(),
             encrypted: false,
         };
-        let err = Job::build(storage, opened(vec![unit], 40), 64)
-            .err()
-            .unwrap();
+        let err = Job::build_with_limits(
+            Arc::clone(&storage),
+            opened(vec![make_unit()], 40),
+            64,
+            Some(128),
+        )
+        .err()
+        .unwrap();
         assert!(err.is::<archive::Damaged>(), "{err:#}");
+        assert!(Job::build_with_limits(storage, opened(vec![make_unit()], 40), 64, None).is_ok());
         fs::remove_dir_all(&dir).unwrap();
     }
 }
