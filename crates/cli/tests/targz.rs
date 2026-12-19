@@ -1096,3 +1096,80 @@ fn crafted_journal_cursor_overflows_fail_cleanly() {
         );
     }
 }
+
+/// A crafted journal whose resumed file size is a multiple of 512 that
+/// overflows 4096-byte rounding (`u64::MAX - 511`) must fail cleanly on both
+/// `check` and `list` instead of panicking.
+#[test]
+fn crafted_journal_4096_rounding_overflow_fails_cleanly() {
+    let mut small = Files::new();
+    small.insert("hello.txt".into(), b"hello world\n".to_vec());
+    let tar = tar_bytes(&small);
+    let gz = gzip(&tar, &[], 6);
+
+    let overflow_size = u64::MAX - 511;
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("rounding_overflow.tar.gz");
+    fs::write(&archive, &gz).unwrap();
+    let [journal, tail] = side_files(&archive);
+    let size = gz.len() as u64;
+    fs::write(&tail, b"").unwrap();
+    fs::write(
+        &journal,
+        serde_json::json!({
+            "version": 3,
+            "format": "tar.gz",
+            "parts": [[&archive, size]],
+            "tail_start": size,
+            "tail_crc": 0,
+            "output": tmp.path().join("out"),
+            "total_size": 0,
+            "committed_len": size,
+            "links": [],
+            "resume": {
+                "unit": 0,
+                "written": overflow_size,
+                "bit": 0,
+                "crc": 0,
+                "stream": {
+                    "kind": "gzip",
+                    "member_start": true,
+                    "member_crc": 0,
+                    "member_len": 0,
+                    "window": "",
+                    "tar_pos": overflow_size,
+                    "at": {
+                        "file": {
+                            "path": "a",
+                            "size": overflow_size,
+                            "mode": null,
+                            "mtime": null,
+                            "data_start": 0
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    for cmd in ["check", "list"] {
+        let run = hatchzip(&[cmd, archive.to_str().unwrap()], &[]);
+        assert!(
+            !run.status.success(),
+            "{cmd}: expected clean failure, got success"
+        );
+        assert_ne!(
+            run.status.code(),
+            Some(101),
+            "{cmd}: process panicked: {}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        assert!(
+            stderr.contains("inconsistent"),
+            "{cmd}: expected 'inconsistent' in stderr, got: {stderr}"
+        );
+    }
+}
