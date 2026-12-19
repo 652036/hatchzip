@@ -386,9 +386,10 @@ fn extract(
     let output = if here { Output::Default } else { output };
     let kept: Vec<PathBuf>;
     let mut resumed = false;
-    // Wait for any in-flight space-plan thread to release the shared job, then
-    // take it out and promote it in place when the archive on disk is unchanged.
-    let reused = match existing_job.and_then(|s| s.lock().ok().and_then(|mut g| g.take())) {
+    // Try to take the shared job without blocking: if a concurrent Test or
+    // space-plan thread holds the lock, fall back to a fresh open instead of
+    // stalling in Checking.
+    let reused = match existing_job.and_then(|s| s.try_lock().ok().and_then(|mut g| g.take())) {
         Some(job) => {
             session::promote_for_extract(job, &primary, &paths, output.clone(), only.as_deref())?
         }
@@ -601,14 +602,13 @@ fn test(
 ) -> Result<()> {
     send(Update::Checking);
     let (primary, paths) = session::locate(archive)?;
-    if let Some(shared) = existing_job {
-        let guard = shared.lock().expect("job lock poisoned");
-        if let Some(job) = guard
+    if let Some(shared) = existing_job
+        && let Ok(guard) = shared.try_lock()
+        && let Some(job) = guard
             .as_ref()
             .filter(|j| session::can_reuse_for_test(j, &primary, &paths))
-        {
-            return run_test_job(job, counters, send);
-        }
+    {
+        return run_test_job(job, counters, send);
     }
     let job = match open(
         &primary,
@@ -2101,5 +2101,50 @@ mod tests {
             "journal presence must trigger fallback to fresh open"
         );
         assert!(updates.last().is_some_and(|u| u.starts_with("failed: ")));
+    }
+
+    #[test]
+    fn extract_does_not_block_when_shared_job_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = zip_with(dir.path(), "game.zip", &[("a.txt", b"hello")]);
+        let (primary, paths) = session::locate(&archive).unwrap();
+        let (State::Fresh(job, _), _) = session::open_encrypted(
+            &primary,
+            &paths,
+            Output::Default,
+            None,
+            false,
+            None,
+            &Arc::default(),
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected fresh job");
+        };
+        let shared: SharedJob = Arc::new(Mutex::new(Some(job)));
+
+        // Simulate an in-flight Test holding the SharedJob mutex.
+        let _held = shared.lock().unwrap();
+
+        let out = dir.path().join("out");
+        let counters = Arc::new(Counters::default());
+        let opens_before = session::open_count();
+        let mut req = keep(&archive, Some(out.clone()));
+        req.set_job(shared.clone());
+        assert_eq!(
+            collect(&req, &counters),
+            [
+                "checking",
+                "planned",
+                "working, keeping the archive",
+                "extracted, archive kept"
+            ]
+        );
+        assert_eq!(
+            session::open_count() - opens_before,
+            1,
+            "locked SharedJob must fall back to a fresh open instead of blocking"
+        );
+        assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello");
     }
 }

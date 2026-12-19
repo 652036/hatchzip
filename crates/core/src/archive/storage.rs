@@ -29,11 +29,41 @@ pub struct Tail {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: SystemTime,
+    id: platform::FileId,
+}
+
+fn stamp_path(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let id = platform::file_id(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        mtime,
+        id,
+    })
+}
+
+fn stamp_file(file: &File) -> Option<FileStamp> {
+    let meta = file.metadata().ok()?;
+    let mtime = meta.modified().ok()?;
+    let id = platform::file_id_of(file).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        mtime,
+        id,
+    })
+}
+
 pub struct Storage {
     parts: Arc<[Part]>,
-    /// Modification times recorded when each part was opened, used to check
-    /// whether the archive changed on disk before reusing a read-only handle.
-    part_mtimes: Arc<[Option<SystemTime>]>,
+    /// File length, modification time, and platform file identity recorded
+    /// when each part was opened, used to check whether the archive changed
+    /// on disk before reusing a read-only handle.
+    part_stamps: Arc<[Option<FileStamp>]>,
     /// The first part stays open and locked for the whole writable run, so
     /// two runs can't eat the same archive. `None` while read-only so no OS
     /// handle blocks a later exclusive open on Windows.
@@ -76,12 +106,17 @@ impl Storage {
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
         let paths = volume_set(path)?;
         let mut parts = Vec::with_capacity(paths.len());
-        let mut mtimes = Vec::with_capacity(paths.len());
+        let mut stamps = Vec::with_capacity(paths.len());
         let mut start = 0;
         for p in paths {
             let meta = fs::metadata(&p).with_context(|| format!("reading {}", p.display()))?;
             let len = meta.len();
-            mtimes.push(meta.modified().ok());
+            let stamp = meta
+                .modified()
+                .ok()
+                .zip(platform::file_id(&p).ok())
+                .map(|(mtime, id)| FileStamp { len, mtime, id });
+            stamps.push(stamp);
             parts.push(Part {
                 path: p,
                 start,
@@ -89,16 +124,16 @@ impl Storage {
             });
             start += len;
         }
-        Self::with_parts(parts, mtimes, writable)
+        Self::with_parts(parts, stamps, writable)
     }
 
     /// Reopens a set whose original layout was recorded in the journal.
     pub fn from_parts(recorded: &[(PathBuf, u64)], writable: bool) -> Result<Self> {
         let mut parts = Vec::with_capacity(recorded.len());
-        let mut mtimes = Vec::with_capacity(recorded.len());
+        let mut stamps = Vec::with_capacity(recorded.len());
         let mut start = 0;
         for (path, len) in recorded {
-            mtimes.push(fs::metadata(path).ok().and_then(|m| m.modified().ok()));
+            stamps.push(stamp_path(path));
             parts.push(Part {
                 path: path.clone(),
                 start,
@@ -106,12 +141,12 @@ impl Storage {
             });
             start += len;
         }
-        Self::with_parts(parts, mtimes, writable)
+        Self::with_parts(parts, stamps, writable)
     }
 
     fn with_parts(
         parts: Vec<Part>,
-        mtimes: Vec<Option<SystemTime>>,
+        stamps: Vec<Option<FileStamp>>,
         writable: bool,
     ) -> Result<Self> {
         let path = &parts[0].path;
@@ -126,7 +161,7 @@ impl Storage {
         };
         Ok(Self {
             parts: parts.into(),
-            part_mtimes: mtimes.into(),
+            part_stamps: stamps.into(),
             first: Mutex::new(first),
             whole: AtomicBool::new(false),
             reads: Arc::default(),
@@ -136,19 +171,35 @@ impl Storage {
 
     /// Upgrades a read-only storage handle in place to an exclusive writable
     /// lock, running the same symlink and lock checks as a fresh writable open.
-    pub fn upgrade_writable(&self) -> Result<()> {
+    /// Returns `Ok(false)` without holding the lock if the locked file handle's
+    /// length, modification time, or platform file identity no longer match
+    /// what was recorded when this storage was opened.
+    pub fn upgrade_writable(&self) -> Result<bool> {
         let mut guard = self.first.lock().expect("storage lock poisoned");
-        if guard.is_some() {
-            return Ok(());
+        if let Some(file) = guard.as_ref() {
+            return Ok(self.first_handle_matches(file));
         }
         check_no_symlinks(&self.parts)?;
         let file = open_first_exclusive(&self.parts[0].path)?;
+        if !self.first_handle_matches(&file) {
+            drop(file);
+            return Ok(false);
+        }
         *guard = Some(file);
-        Ok(())
+        Ok(true)
     }
 
-    /// Whether every volume's path, length, and modification time on disk
-    /// still match what was recorded when this storage was opened.
+    fn first_handle_matches(&self, file: &File) -> bool {
+        let Some(expected) = self.part_stamps.first().copied().flatten() else {
+            return false;
+        };
+        stamp_file(file) == Some(expected)
+    }
+
+    /// Whether every volume's path, length, modification time, and platform
+    /// file identity on disk still match what was recorded when this storage
+    /// was opened. When the first volume is already locked, its handle is
+    /// validated directly as well.
     pub fn matches_disk(&self) -> bool {
         let Ok(discovered) = volume_set(self.primary()) else {
             return false;
@@ -156,23 +207,27 @@ impl Storage {
         if discovered.len() != self.parts.len() {
             return false;
         }
-        for ((part, disc_path), &opened_mtime) in self
+        {
+            let guard = self.first.lock().expect("storage lock poisoned");
+            if let Some(file) = guard.as_ref()
+                && !self.first_handle_matches(file)
+            {
+                return false;
+            }
+        }
+        for ((part, disc_path), &opened_stamp) in self
             .parts
             .iter()
             .zip(&discovered)
-            .zip(self.part_mtimes.iter())
+            .zip(self.part_stamps.iter())
         {
             if &part.path != disc_path {
                 return false;
             }
-            let Ok(meta) = fs::metadata(&part.path) else {
+            let Some(expected) = opened_stamp else {
                 return false;
             };
-            if meta.len() != part.len {
-                return false;
-            }
-            let current_mtime = meta.modified().ok();
-            if current_mtime.is_none() || current_mtime != opened_mtime {
+            if stamp_path(&part.path) != Some(expected) {
                 return false;
             }
         }
@@ -1091,11 +1146,37 @@ mod tests {
         }
 
         // Once free, upgrading acquires the lock and allows truncation.
-        storage.upgrade_writable().unwrap();
+        assert!(storage.upgrade_writable().unwrap());
         assert!(Storage::open(&path, true).is_err());
         storage.set_len(4).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"0123");
         // Length on disk no longer matches the initial open.
         assert!(!storage.matches_disk());
+    }
+
+    #[test]
+    fn replaced_file_with_same_len_and_mtime_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.zip");
+        fs::write(&path, b"0123456789").unwrap();
+        let orig_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let storage = Storage::open(&path, false).unwrap();
+        assert!(storage.matches_disk());
+
+        // Replace with a distinct file that has the exact same length and
+        // preserved mtime (simulating coarse filesystem ticks or `cp -p`).
+        let replacement = dir.path().join("replacement.zip");
+        {
+            let mut f = File::create(&replacement).unwrap();
+            io::Write::write_all(&mut f, b"9876543210").unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        fs::rename(&replacement, &path).unwrap();
+
+        assert!(!storage.matches_disk());
+        assert!(!storage.upgrade_writable().unwrap());
+        // A rejected upgrade must release the exclusive lock so a fresh open works.
+        assert!(Storage::open(&path, true).is_ok());
     }
 }
