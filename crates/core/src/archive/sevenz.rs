@@ -551,6 +551,10 @@ impl<'a> SliceReader<'a> {
         Self { data, pos: 0 }
     }
 
+    fn remaining(&self) -> usize {
+        self.data.len().saturating_sub(self.pos)
+    }
+
     fn read_u8(&mut self) -> Result<u8> {
         let b = *self.data.get(self.pos).ok_or_else(inconsistent)?;
         self.pos += 1;
@@ -587,17 +591,36 @@ impl<'a> SliceReader<'a> {
         usize::try_from(self.read_u64_var()?).map_err(|_| inconsistent())
     }
 
-    fn read_all_or_bits(&mut self, count: usize) -> Result<Vec<bool>> {
+    fn read_all_or_bits(&mut self, count: usize, value_bytes: usize) -> Result<Vec<bool>> {
+        if count > MAX_DIRECT_HEADER_ITEMS {
+            return Err(inconsistent());
+        }
         let all_defined = self.read_u8()?;
         if all_defined != 0 {
+            if count
+                .checked_mul(value_bytes)
+                .is_none_or(|need| need > self.remaining())
+            {
+                return Err(inconsistent());
+            }
             return Ok(vec![true; count]);
         }
         let num_bytes = count.div_ceil(8);
         let bytes = self.read_bytes(num_bytes)?;
         let mut out = Vec::with_capacity(count);
+        let mut defined_count = 0usize;
         for i in 0..count {
             let defined = (bytes[i / 8] & (0x80u8 >> (i % 8))) != 0;
+            if defined {
+                defined_count += 1;
+            }
             out.push(defined);
+        }
+        if defined_count
+            .checked_mul(value_bytes)
+            .is_none_or(|need| need > self.remaining())
+        {
+            return Err(inconsistent());
         }
         Ok(out)
     }
@@ -625,7 +648,7 @@ struct RawStreamsInfo<'a> {
 fn parse_raw_folder<'a>(cur: &mut SliceReader<'a>) -> Result<RawFolder<'a>> {
     let start = cur.pos;
     let num_coders = cur.read_usize_var()?;
-    if num_coders == 0 {
+    if num_coders == 0 || num_coders > cur.remaining() {
         return Err(inconsistent());
     }
     let mut total_in = 0usize;
@@ -656,10 +679,16 @@ fn parse_raw_folder<'a>(cur: &mut SliceReader<'a>) -> Result<RawFolder<'a>> {
             single_coder = Some((id, props));
         }
     }
-    if total_out == 0 {
+    if total_out == 0 || total_out > MAX_DIRECT_HEADER_ITEMS || total_out > cur.remaining() {
         return Err(inconsistent());
     }
     let num_bind_pairs = total_out - 1;
+    if num_bind_pairs
+        .checked_mul(2)
+        .is_none_or(|need| need > cur.remaining())
+    {
+        return Err(inconsistent());
+    }
     for _ in 0..num_bind_pairs {
         let _in_idx = cur.read_usize_var()?;
         let _out_idx = cur.read_usize_var()?;
@@ -668,6 +697,9 @@ fn parse_raw_folder<'a>(cur: &mut SliceReader<'a>) -> Result<RawFolder<'a>> {
         .checked_sub(num_bind_pairs)
         .ok_or_else(inconsistent)?;
     if num_pack_streams > 1 {
+        if num_pack_streams > cur.remaining() {
+            return Err(inconsistent());
+        }
         for _ in 0..num_pack_streams {
             let _pack_idx = cur.read_usize_var()?;
         }
@@ -696,23 +728,33 @@ fn parse_streams_info<'a>(cur: &mut SliceReader<'a>) -> Result<RawStreamsInfo<'a
     if nid == K_PACK_INFO {
         pack_pos = cur.read_u64_var()?;
         let num_pack_streams = cur.read_usize_var()?;
+        if num_pack_streams > MAX_DIRECT_HEADER_ITEMS {
+            return Err(inconsistent());
+        }
         let mut pid = cur.read_u8()?;
         if pid == K_SIZE {
+            if num_pack_streams > cur.remaining() {
+                return Err(inconsistent());
+            }
             pack_sizes = Vec::with_capacity(num_pack_streams);
             for _ in 0..num_pack_streams {
                 pack_sizes.push(cur.read_u64_var()?);
             }
             pid = cur.read_u8()?;
         }
-        pack_crcs = vec![None; num_pack_streams];
         if pid == K_CRC {
-            let defined = cur.read_all_or_bits(num_pack_streams)?;
-            for (slot, is_def) in pack_crcs.iter_mut().zip(defined) {
-                if is_def {
-                    *slot = Some(cur.read_u32_le()?);
-                }
+            let defined = cur.read_all_or_bits(num_pack_streams, 4)?;
+            pack_crcs = Vec::with_capacity(num_pack_streams);
+            for is_def in defined {
+                pack_crcs.push(if is_def {
+                    Some(cur.read_u32_le()?)
+                } else {
+                    None
+                });
             }
             pid = cur.read_u8()?;
+        } else {
+            pack_crcs = vec![None; pack_sizes.len()];
         }
         if pid != K_END {
             return Err(inconsistent());
@@ -729,9 +771,27 @@ fn parse_streams_info<'a>(cur: &mut SliceReader<'a>) -> Result<RawStreamsInfo<'a
         if external != 0 {
             return Err(inconsistent());
         }
+        // Each folder needs at least num_coders (1 byte), one coder flags byte
+        // (1 byte), and one unpack size varint (1 byte).
+        if num_folders > MAX_DIRECT_HEADER_ITEMS
+            || num_folders
+                .checked_mul(3)
+                .is_none_or(|need| need > cur.remaining())
+        {
+            return Err(inconsistent());
+        }
         folders = Vec::with_capacity(num_folders);
+        let mut total_unpack_sizes = 0usize;
         for _ in 0..num_folders {
-            folders.push(parse_raw_folder(cur)?);
+            let folder = parse_raw_folder(cur)?;
+            total_unpack_sizes = total_unpack_sizes
+                .checked_add(folder.unpack_sizes.len())
+                .ok_or_else(inconsistent)?;
+            if total_unpack_sizes > MAX_DIRECT_HEADER_ITEMS || total_unpack_sizes > cur.remaining()
+            {
+                return Err(inconsistent());
+            }
+            folders.push(folder);
         }
         if cur.read_u8()? != K_CODERS_UNPACK_SIZE {
             return Err(inconsistent());
@@ -743,7 +803,7 @@ fn parse_streams_info<'a>(cur: &mut SliceReader<'a>) -> Result<RawStreamsInfo<'a
         }
         let mut uid = cur.read_u8()?;
         if uid == K_CRC {
-            let defined = cur.read_all_or_bits(num_folders)?;
+            let defined = cur.read_all_or_bits(num_folders, 4)?;
             for (folder, is_def) in folders.iter_mut().zip(defined) {
                 folder.has_crc = is_def;
                 if is_def {
@@ -761,16 +821,26 @@ fn parse_streams_info<'a>(cur: &mut SliceReader<'a>) -> Result<RawStreamsInfo<'a
     if nid == K_SUB_STREAMS_INFO {
         let mut sid = cur.read_u8()?;
         if sid == K_NUM_UNPACK_STREAM {
+            let mut total_substreams = 0usize;
             for folder in &mut folders {
-                folder.num_substreams = cur.read_usize_var()?;
+                let n = cur.read_usize_var()?;
+                total_substreams = total_substreams.checked_add(n).ok_or_else(inconsistent)?;
+                if total_substreams > MAX_DIRECT_HEADER_ITEMS || total_substreams > cur.data.len() {
+                    return Err(inconsistent());
+                }
+                folder.num_substreams = n;
             }
             sid = cur.read_u8()?;
         }
         if sid == K_SIZE {
             for folder in &mut folders {
                 if folder.num_substreams > 1 {
-                    let mut sizes = Vec::with_capacity(folder.num_substreams - 1);
-                    for _ in 0..folder.num_substreams - 1 {
+                    let count = folder.num_substreams - 1;
+                    if count > cur.remaining() {
+                        return Err(inconsistent());
+                    }
+                    let mut sizes = Vec::with_capacity(count);
+                    for _ in 0..count {
                         sizes.push(cur.read_u64_var()?);
                     }
                     folder.substream_sizes = sizes;
@@ -784,7 +854,7 @@ fn parse_streams_info<'a>(cur: &mut SliceReader<'a>) -> Result<RawStreamsInfo<'a
                 .filter(|f| f.num_substreams != 1 || !f.has_crc)
                 .try_fold(0usize, |acc, f| acc.checked_add(f.num_substreams))
                 .ok_or_else(inconsistent)?;
-            let defined = cur.read_all_or_bits(num_digests)?;
+            let defined = cur.read_all_or_bits(num_digests, 4)?;
             let mut idx = 0;
             for folder in &mut folders {
                 if folder.num_substreams != 1 || !folder.has_crc {
@@ -823,6 +893,10 @@ fn parse_streams_info<'a>(cur: &mut SliceReader<'a>) -> Result<RawStreamsInfo<'a
 /// Upper bound on raw/encoded 7z header buffers allocated by the direct
 /// header rewriter; larger headers fall back to `rebuild_header_fallback`.
 const MAX_DIRECT_HEADER_BYTES: usize = 64 * 1024 * 1024;
+
+/// Hard cap on varint-driven item counts (pack streams, folders, coders,
+/// substreams, digests) parsed by the direct header rewriter.
+const MAX_DIRECT_HEADER_ITEMS: usize = 4 * 1024 * 1024;
 
 /// Reads and CRC-verifies the original 7z header bytes from `reader`,
 /// decoding single-block COPY/LZMA/LZMA2 `K_ENCODED_HEADER` headers directly.
@@ -899,7 +973,7 @@ fn decode_encoded_header(reader: &mut Reader, info_bytes: &[u8]) -> Result<Optio
     let mut packed = vec![0u8; pack_len];
     reader.seek(SeekFrom::Start(pack_at))?;
     reader.read_exact(&mut packed)?;
-    if let Some(expected_crc) = info.pack_crcs[0]
+    if let Some(expected_crc) = info.pack_crcs.first().copied().flatten()
         && crc32fast::hash(&packed) != expected_crc
     {
         return Err(inconsistent());
@@ -1072,7 +1146,7 @@ fn rebuild_header_direct(
             let sz = streams.pack_sizes[p];
             kept_pack_total = kept_pack_total.checked_add(sz).ok_or_else(unusual)?;
             kept_pack_sizes.push(sz);
-            kept_pack_crcs.push(streams.pack_crcs[p]);
+            kept_pack_crcs.push(streams.pack_crcs.get(p).copied().flatten());
         }
     }
     if Some(kept_pack_total) != keep.checked_sub(SIGNATURE_HEADER_SIZE) {
@@ -1723,5 +1797,75 @@ mod tests {
 
         let mut cur = SliceReader::new(&raw);
         assert!(parse_streams_info(&mut cur).is_err());
+    }
+
+    #[test]
+    fn parse_streams_info_rejects_unbounded_varint_allocations() {
+        // 1. Huge num_pack_streams with K_SIZE inside a tiny header.
+        let mut raw = vec![K_PACK_INFO];
+        write_u64_var(&mut raw, 0);
+        write_u64_var(&mut raw, 1u64 << 32);
+        raw.push(K_SIZE);
+        assert!(parse_streams_info(&mut SliceReader::new(&raw)).is_err());
+
+        // 2. Huge num_pack_streams without K_SIZE (K_END directly).
+        let mut raw = vec![K_PACK_INFO];
+        write_u64_var(&mut raw, 0);
+        write_u64_var(&mut raw, 1u64 << 32);
+        raw.push(K_END);
+        assert!(parse_streams_info(&mut SliceReader::new(&raw)).is_err());
+
+        // 3. Huge num_folders inside a tiny header.
+        let mut raw = vec![K_UNPACK_INFO, K_FOLDER];
+        write_u64_var(&mut raw, 1u64 << 32);
+        raw.push(0); // external = 0
+        assert!(parse_streams_info(&mut SliceReader::new(&raw)).is_err());
+
+        // 4. Huge num_substreams (1 << 32) with K_CRC + all_defined = 1.
+        let mut raw = vec![K_UNPACK_INFO, K_FOLDER];
+        write_u64_var(&mut raw, 1); // 1 folder
+        raw.push(0); // external = 0
+        write_u64_var(&mut raw, 1); // 1 coder
+        raw.push(1); // flags: id_size=1, simple, no props
+        raw.push(0x00); // COPY
+        raw.push(K_CODERS_UNPACK_SIZE);
+        write_u64_var(&mut raw, 0);
+        raw.push(K_END);
+        raw.push(K_SUB_STREAMS_INFO);
+        raw.push(K_NUM_UNPACK_STREAM);
+        write_u64_var(&mut raw, 1u64 << 32);
+        raw.push(K_CRC);
+        raw.push(1); // all_defined = 1 with zero CRC bytes following
+        raw.push(K_END);
+        raw.push(K_END);
+        assert!(parse_streams_info(&mut SliceReader::new(&raw)).is_err());
+
+        // 5. Moderate num_substreams exceeding remaining bytes in K_SIZE.
+        let mut raw = vec![K_UNPACK_INFO, K_FOLDER];
+        write_u64_var(&mut raw, 1);
+        raw.push(0);
+        write_u64_var(&mut raw, 1);
+        raw.push(1);
+        raw.push(0x00);
+        raw.push(K_CODERS_UNPACK_SIZE);
+        write_u64_var(&mut raw, 0);
+        raw.push(K_END);
+        raw.push(K_SUB_STREAMS_INFO);
+        raw.push(K_NUM_UNPACK_STREAM);
+        write_u64_var(&mut raw, 16);
+        raw.push(K_SIZE);
+        // Only 2 bytes left, cannot hold 15 substream sizes.
+        raw.push(0);
+        raw.push(K_END);
+        assert!(parse_streams_info(&mut SliceReader::new(&raw)).is_err());
+
+        // 6. Direct read_all_or_bits with all_defined = 1 and insufficient bytes.
+        let data = [1u8]; // all_defined = 1, 0 bytes remaining
+        assert!(SliceReader::new(&data).read_all_or_bits(1024, 4).is_err());
+        assert!(
+            SliceReader::new(&data)
+                .read_all_or_bits(1usize << 30, 4)
+                .is_err()
+        );
     }
 }
