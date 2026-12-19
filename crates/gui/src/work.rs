@@ -602,42 +602,71 @@ fn test(
 ) -> Result<()> {
     send(Update::Checking);
     let (primary, paths) = session::locate(archive)?;
-    if let Some(shared) = existing_job
-        && let Ok(guard) = shared.try_lock()
-        && let Some(job) = guard
-            .as_ref()
-            .filter(|j| session::can_reuse_for_test(j, &primary, &paths))
+    let outcome = if let Some(shared) = existing_job
+        && let Some(job) = shared.try_lock().ok().and_then(|mut guard| guard.take())
     {
-        return run_test_job(job, counters, send);
-    }
-    let job = match open(
-        &primary,
-        &paths,
-        Output::Default,
-        None,
-        false,
-        secret,
-        counters,
-        send,
-    )? {
-        State::Fresh(job, _) => job,
-        _ => bail!(
-            "this archive is partially extracted and cannot be tested. Resume or restore it first"
-        ),
+        struct Restore<'a>(&'a SharedJob, Option<Job>);
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                if let Some(job) = self.1.take()
+                    && let Ok(mut guard) = self.0.lock()
+                    && guard.is_none()
+                {
+                    *guard = Some(job);
+                }
+            }
+        }
+        let restore = Restore(shared, Some(job));
+        let job = restore.1.as_ref().expect("job present");
+        if session::can_reuse_for_test(job, &primary, &paths) {
+            Some(run_test_job(job, counters, send)?)
+        } else {
+            None
+        }
+    } else {
+        None
     };
-    run_test_job(&job, counters, send)
+    let outcome = match outcome {
+        Some(outcome) => outcome,
+        None => {
+            let job = match open(
+                &primary,
+                &paths,
+                Output::Default,
+                None,
+                false,
+                secret,
+                counters,
+                send,
+            )? {
+                State::Fresh(job, _) => job,
+                _ => bail!(
+                    "this archive is partially extracted and cannot be tested. Resume or restore \
+                     it first"
+                ),
+            };
+            run_test_job(&job, counters, send)?
+        }
+    };
+    match outcome {
+        Some(count) => send(Update::Tested(count)),
+        None => send(Update::Paused),
+    }
+    Ok(())
 }
 
-fn run_test_job(job: &Job, counters: &Arc<Counters>, send: &dyn Fn(Update)) -> Result<()> {
+fn run_test_job(
+    job: &Job,
+    counters: &Arc<Counters>,
+    send: &dyn Fn(Update),
+) -> Result<Option<usize>> {
     let sfv = session::check_sfv(&job.storage, &|| counters.stop.load(Ordering::Relaxed));
     if sfv.is_err() && counters.stop.load(Ordering::Relaxed) {
-        send(Update::Paused);
-        return Ok(());
+        return Ok(None);
     }
     sfv?;
     verify(job, counters, send).context("the archive is damaged")?;
-    send(Update::Tested(job.item_count()));
-    Ok(())
+    Ok(Some(job.item_count()))
 }
 
 fn restore(archive: &Path, send: &dyn Fn(Update)) -> Result<()> {
@@ -2146,5 +2175,76 @@ mod tests {
             "locked SharedJob must fall back to a fresh open instead of blocking"
         );
         assert_eq!(std::fs::read(out.join("a.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn test_does_not_hold_shared_job_mutex_during_verification() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = zip_with(dir.path(), "game.zip", &[("a.txt", b"hello")]);
+        let (primary, paths) = session::locate(&archive).unwrap();
+        let (State::Fresh(job, _), _) = session::open_encrypted(
+            &primary,
+            &paths,
+            Output::Default,
+            None,
+            false,
+            None,
+            &Arc::default(),
+            |_| None,
+        )
+        .unwrap() else {
+            panic!("expected fresh job");
+        };
+        let shared: SharedJob = Arc::new(Mutex::new(Some(job)));
+
+        let counters = Arc::new(Counters::default());
+        let opens_before = session::open_count();
+        let saw_verifying = AtomicBool::new(false);
+        let saw_tested = AtomicBool::new(false);
+        let req = Request::Test {
+            archive: archive.clone(),
+            password: None,
+            job: Some(shared.clone()),
+        };
+        run(
+            &req,
+            &counters,
+            &|u| match u {
+                Update::Verifying => {
+                    saw_verifying.store(true, Ordering::Relaxed);
+                    // Space-plan threads use blocking `lock()`; the mutex must
+                    // not be held while `run_test_job` is running.
+                    let guard = shared
+                        .try_lock()
+                        .expect("SharedJob mutex must not be held during verification");
+                    assert!(
+                        guard.is_none(),
+                        "Job should be taken out of SharedJob while testing"
+                    );
+                }
+                Update::Tested(1) => {
+                    saw_tested.store(true, Ordering::Relaxed);
+                    // Job must already be restored before Tested is delivered.
+                    let guard = shared
+                        .try_lock()
+                        .expect("SharedJob mutex must be unlocked when Tested is sent");
+                    assert!(
+                        guard.is_some(),
+                        "Job should be restored to SharedJob before Tested is sent"
+                    );
+                }
+                _ => {}
+            },
+            &mut |_| None,
+            &mut |_, _, _| None,
+        );
+        assert!(saw_verifying.load(Ordering::Relaxed));
+        assert!(saw_tested.load(Ordering::Relaxed));
+        assert_eq!(
+            session::open_count() - opens_before,
+            0,
+            "Test should still reuse the open Job without reopening"
+        );
+        assert!(shared.lock().unwrap().is_some());
     }
 }
