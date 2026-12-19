@@ -1,11 +1,14 @@
 //! Bzip2 blocks feed the shared tar parser. Boundaries are accepted only
 //! after a synthetic one-block stream decodes and verifies its CRC.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Cursor, Read, Seek, SeekFrom};
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, anyhow, bail};
 
+use super::parallel::{self, Prefetch};
 use super::storage::{Reader, Storage};
 use super::targz::{BUF, CodecKind, Event, Feed, Profile, StreamPoint, TarAt, TarStream};
 use super::{Format, Item, Kind, Opened, Sink, SolidStream, SolidWalker, Unit, Worker};
@@ -78,17 +81,57 @@ fn find_magic(bytes: &[u8], base: u64, from_bit: u64) -> Option<(u64, u64)> {
     None
 }
 
+#[derive(Clone, Debug)]
+struct VerifiedBlock {
+    start_bit: u64,
+    end_bit: u64,
+    level: u8,
+    crc: u32,
+    next_point: BzPoint,
+}
+
 pub struct Solid {
     storage: Arc<Storage>,
     /// The point the scan began at: a resumed run's, or the start.
     from: Option<Resume>,
     profile: Profile,
+    /// Verified block boundaries discovered during `open`, reused by
+    /// `Run::stream_solid` and `TarBz2Worker` to decode directly in parallel
+    /// without repeating `find_magic` scanning.
+    blocks: Arc<OnceLock<Vec<VerifiedBlock>>>,
 }
 
 impl Solid {
     /// Decodes from `from`, or from the start of the archive.
     pub fn walk(&self, from: Option<&Resume>) -> Result<Walker> {
-        Walker::new(&self.storage, from)
+        self.walk_with_threads(from, 1)
+    }
+
+    /// Decodes from `from`, or from the start of the archive, using up to
+    /// `threads` worker threads.
+    pub fn walk_with_threads(&self, from: Option<&Resume>, threads: usize) -> Result<Walker> {
+        let same_start = match (&self.from, from) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.bit == b.bit
+                    && a.crc == b.crc
+                    && match (a.stream.as_deref(), b.stream.as_deref()) {
+                        (Some(sa), Some(sb)) => {
+                            sa.kind == sb.kind
+                                && sa.level == sb.level
+                                && sa.combined_crc == sb.combined_crc
+                                && sa.member_start == sb.member_start
+                                && sa.tar_pos == sb.tar_pos
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
+            _ => false,
+        };
+        let cached = same_start.then(|| self.blocks.get().cloned()).flatten();
+        let record = (same_start && cached.is_none()).then(|| Arc::clone(&self.blocks));
+        Walker::new_with_threads(&self.storage, from, threads, cached, record)
     }
 }
 
@@ -96,15 +139,206 @@ impl Solid {
 /// and measuring it. Damage anywhere is found here, before anything is
 /// touched.
 pub struct Walker {
-    inner: TarStream<Bzip2>,
+    inner: TarStream<BzFeed>,
+}
+
+enum BzFeed {
+    Scan(Box<Bzip2<Reader>>),
+    Cached(CachedBzip2),
+}
+
+impl Feed for BzFeed {
+    fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
+        match self {
+            BzFeed::Scan(bz) => bz.read(buf),
+            BzFeed::Cached(c) => c.read(buf),
+        }
+    }
+
+    fn restartable(&self) -> bool {
+        match self {
+            BzFeed::Scan(bz) => bz.restart_point().is_some(),
+            BzFeed::Cached(c) => c.restart_point().is_some(),
+        }
+    }
+
+    fn point(&self, tar_pos: u64, at: TarAt, written: u64) -> Result<Resume> {
+        let p = match self {
+            BzFeed::Scan(bz) => bz.restart_point(),
+            BzFeed::Cached(c) => c.restart_point(),
+        }
+        .ok_or_else(|| anyhow!("the bzip2 stream cannot be resumed here"))?;
+        Ok(Resume {
+            unit: 0,
+            written,
+            bit: p.bit,
+            crc: 0,
+            stream: Some(Box::new(StreamPoint {
+                kind: CodecKind::Bzip2,
+                member_start: p.stream_start,
+                member_crc: 0,
+                member_len: 0,
+                level: Some(p.level),
+                combined_crc: Some(p.crc),
+                window: Vec::new(),
+                block: 0,
+                tar_pos,
+                at,
+            })),
+        })
+    }
+
+    fn point_byte(&self) -> Option<u64> {
+        match self {
+            BzFeed::Scan(bz) => bz.restart_point().map(|p| p.bit / 8),
+            BzFeed::Cached(c) => c.restart_point().map(|p| p.bit / 8),
+        }
+    }
+}
+
+struct CachedBzip2 {
+    storage: Arc<Storage>,
+    blocks: Vec<VerifiedBlock>,
+    index: usize,
+    point: BzPoint,
+    prefetch: Option<Prefetch<Vec<u8>>>,
+    raw_scratch: Vec<u8>,
+    decode_scratch: Vec<u8>,
+    output: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+impl CachedBzip2 {
+    fn new(
+        storage: Arc<Storage>,
+        blocks: Vec<VerifiedBlock>,
+        start_point: BzPoint,
+        threads: usize,
+    ) -> Self {
+        let done = blocks.is_empty();
+        let prefetch = if threads > 1 && blocks.len() > 1 {
+            let p_storage = Arc::clone(&storage);
+            let p_blocks = Arc::new(blocks.clone());
+            Some(Prefetch::spawn(
+                blocks.len(),
+                threads,
+                parallel::DEFAULT_BYTE_BUDGET,
+                || (Vec::<u8>::new(), Vec::<u8>::new()),
+                move |idx, (raw_buf, scratch)| {
+                    decode_verified_block(&p_storage, &p_blocks[idx], raw_buf, scratch)
+                },
+                Vec::len,
+            ))
+        } else {
+            None
+        };
+        Self {
+            storage,
+            blocks,
+            index: 0,
+            point: start_point,
+            prefetch,
+            raw_scratch: Vec::new(),
+            decode_scratch: Vec::new(),
+            output: Vec::new(),
+            pos: 0,
+            done,
+        }
+    }
+
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        while self.pos == self.output.len() {
+            if self.done {
+                return Ok(0);
+            }
+            if self.index >= self.blocks.len() {
+                self.done = true;
+                return Ok(0);
+            }
+            let decoded = if let Some(prefetch) = self.prefetch.as_mut() {
+                match prefetch.recv(Vec::len) {
+                    Some(res) => res?,
+                    None => {
+                        self.done = true;
+                        return Ok(0);
+                    }
+                }
+            } else {
+                decode_verified_block(
+                    &self.storage,
+                    &self.blocks[self.index],
+                    &mut self.raw_scratch,
+                    &mut self.decode_scratch,
+                )?
+            };
+            self.point = self.blocks[self.index].next_point.clone();
+            self.index += 1;
+            self.output = decoded;
+            self.pos = 0;
+            if self.output.is_empty() && self.index >= self.blocks.len() {
+                self.done = true;
+                return Ok(0);
+            }
+        }
+        let n = buf.len().min(self.output.len() - self.pos);
+        buf[..n].copy_from_slice(&self.output[self.pos..self.pos + n]);
+        self.pos += n;
+        Ok(n)
+    }
+
+    fn restart_point(&self) -> Option<BzPoint> {
+        (!self.done && self.pos == self.output.len()).then(|| self.point.clone())
+    }
+}
+
+fn decode_verified_block(
+    storage: &Storage,
+    b: &VerifiedBlock,
+    raw_buf: &mut Vec<u8>,
+    scratch: &mut Vec<u8>,
+) -> Result<Vec<u8>> {
+    let start_byte = b.start_bit / 8;
+    let end_byte = b.end_bit.div_ceil(8);
+    let byte_len = (end_byte - start_byte) as usize;
+    raw_buf.resize(byte_len, 0);
+    let mut r = storage.reader(None);
+    r.seek(SeekFrom::Start(start_byte))
+        .context("seeking to cached bzip2 block")?;
+    r.read_exact(raw_buf)
+        .context("reading cached bzip2 block")?;
+    let mut out = Vec::new();
+    decode_block_with_scratch(
+        raw_buf,
+        (b.start_bit % 8) as usize,
+        (b.end_bit - b.start_bit) as usize,
+        b.level,
+        b.crc,
+        scratch,
+        &mut out,
+    )
+    .ok_or_else(|| {
+        anyhow!(
+            "the bzip2 block at bit {} failed to decode; the archive is damaged",
+            b.start_bit
+        )
+    })?;
+    Ok(out)
 }
 
 impl Walker {
-    fn new(storage: &Storage, from: Option<&Resume>) -> Result<Self> {
-        let reader = storage.reader(None);
-        let end = storage.original_len();
-        let bz = match from {
-            None => Bzip2::new(reader, end, &BzPoint::start())?,
+    fn new_with_threads(
+        storage: &Arc<Storage>,
+        from: Option<&Resume>,
+        threads: usize,
+        cached: Option<Vec<VerifiedBlock>>,
+        record: Option<Arc<OnceLock<Vec<VerifiedBlock>>>>,
+    ) -> Result<Self> {
+        let start_point = match from {
+            None => BzPoint::start(),
             Some(r) => {
                 let s = r.stream.as_ref().ok_or_else(|| {
                     anyhow!("the journal's resume point does not belong to a compressed tar")
@@ -126,20 +360,32 @@ impl Walker {
                         "the journal's resume point claims a file is open where none is; the archive will not be modified"
                     );
                 }
-                Bzip2::new(
-                    reader,
-                    end,
-                    &BzPoint {
-                        bit: r.bit,
-                        stream_start: s.member_start,
-                        crc: s.combined_crc.ok_or_else(|| anyhow!("the journal lacks the bzip2 combined CRC; restore the original journal before resuming"))?,
-                        level: s.level.ok_or_else(|| anyhow!("the journal lacks the bzip2 level; restore the original journal before resuming"))?,
-                    },
-                )?
+                BzPoint {
+                    bit: r.bit,
+                    stream_start: s.member_start,
+                    crc: s.combined_crc.ok_or_else(|| anyhow!("the journal lacks the bzip2 combined CRC; restore the original journal before resuming"))?,
+                    level: s.level.ok_or_else(|| anyhow!("the journal lacks the bzip2 level; restore the original journal before resuming"))?,
+                }
             }
         };
+        let feed = if let Some(blocks) = cached {
+            BzFeed::Cached(CachedBzip2::new(
+                Arc::clone(storage),
+                blocks,
+                start_point,
+                threads,
+            ))
+        } else {
+            let reader = storage.reader(None);
+            let end = storage.original_len();
+            let mut bz = Bzip2::new_with_threads(reader, end, &start_point, threads)?;
+            if let Some(slot) = record {
+                bz.record_blocks(slot);
+            }
+            BzFeed::Scan(Box::new(bz))
+        };
         Ok(Self {
-            inner: TarStream::new(bz, from)?,
+            inner: TarStream::new(feed, from)?,
         })
     }
 
@@ -178,6 +424,7 @@ pub fn open(storage: &Arc<Storage>, from: Option<&Resume>) -> Result<Opened> {
         storage: storage.clone(),
         from: from.cloned(),
         profile: Profile::default(),
+        blocks: Arc::new(OnceLock::new()),
     };
     let name = storage
         .primary()
@@ -211,12 +458,19 @@ struct TarBz2 {
 }
 
 impl Format for TarBz2 {
-    fn worker(&self, _threads: u32) -> Result<Box<dyn Worker + '_>> {
-        Ok(Box::new(TarBz2Worker { solid: &self.solid }))
+    fn worker(&self, threads: u32) -> Result<Box<dyn Worker + '_>> {
+        Ok(Box::new(TarBz2Worker {
+            solid: &self.solid,
+            threads: threads.max(1) as usize,
+        }))
     }
 
     fn solid(&self) -> Option<&dyn SolidStream> {
         Some(&self.solid)
+    }
+
+    fn verified_on_open(&self) -> bool {
+        true
     }
 }
 
@@ -228,17 +482,28 @@ impl SolidStream for Solid {
     fn walk(&self, from: Option<&Resume>) -> Result<Box<dyn SolidWalker>> {
         Ok(Box::new(self.walk(from)?))
     }
+
+    fn walk_with_threads(
+        &self,
+        from: Option<&Resume>,
+        threads: usize,
+    ) -> Result<Box<dyn SolidWalker>> {
+        Ok(Box::new(self.walk_with_threads(from, threads)?))
+    }
 }
 
 /// Decodes the whole stream in one go, for `test` and `--verify-first`. The
 /// extraction itself goes through the engine's streaming path instead.
 struct TarBz2Worker<'a> {
     solid: &'a Solid,
+    threads: usize,
 }
 
 impl Worker for TarBz2Worker<'_> {
     fn extract(&mut self, _unit: &Unit, sink: &mut dyn Sink) -> Result<()> {
-        let mut w = self.solid.walk(self.solid.from.as_ref())?;
+        let mut w = self
+            .solid
+            .walk_with_threads(self.solid.from.as_ref(), self.threads)?;
         loop {
             match w.next(BUF)? {
                 Event::Entry { item, done, .. } if item.kind == Kind::File => {
@@ -343,18 +608,209 @@ impl BzPoint {
     }
 }
 
+struct CandidateJob {
+    id: u64,
+    generation: u64,
+    raw: Vec<u8>,
+    shift: usize,
+    bits: usize,
+    level: u8,
+    crc: u32,
+}
+
+struct PendingCandidate {
+    id: u64,
+    start_bit: u64,
+    end_bit: u64,
+    magic: u64,
+    level: u8,
+    crc: u32,
+}
+
+struct PoolState {
+    queue: VecDeque<CandidateJob>,
+    results: BTreeMap<u64, Option<Vec<u8>>>,
+    generation: u64,
+    cancelled: bool,
+}
+
+struct PoolInner {
+    state: Mutex<PoolState>,
+    work_cv: Condvar,
+    ready_cv: Condvar,
+}
+
+/// Persistent worker pool for speculative bzip2 candidate decoding during
+/// initial `open` scans. Each worker reuses its synthetic stream scratch
+/// buffer across blocks.
+struct CandidatePool {
+    inner: Arc<PoolInner>,
+    handles: Vec<JoinHandle<()>>,
+    max_in_flight: usize,
+    next_id: u64,
+}
+
+impl CandidatePool {
+    fn new(threads: usize) -> Self {
+        let workers = threads.max(1);
+        let inner = Arc::new(PoolInner {
+            state: Mutex::new(PoolState {
+                queue: VecDeque::new(),
+                results: BTreeMap::new(),
+                generation: 0,
+                cancelled: false,
+            }),
+            work_cv: Condvar::new(),
+            ready_cv: Condvar::new(),
+        });
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let inner = Arc::clone(&inner);
+            handles.push(thread::spawn(move || {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut scratch = Vec::new();
+                    loop {
+                        let job = {
+                            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if st.cancelled {
+                                    return;
+                                }
+                                if let Some(job) = st.queue.pop_front() {
+                                    break job;
+                                }
+                                st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let mut out = Vec::new();
+                        let decoded = decode_block_with_scratch(
+                            &job.raw,
+                            job.shift,
+                            job.bits,
+                            job.level,
+                            job.crc,
+                            &mut scratch,
+                            &mut out,
+                        )
+                        .map(|()| out);
+                        let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                        if st.cancelled {
+                            return;
+                        }
+                        if job.generation == st.generation {
+                            st.results.insert(job.id, decoded);
+                            inner.ready_cv.notify_one();
+                        }
+                    }
+                }));
+                if run.is_err() {
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.cancelled = true;
+                    st.queue.clear();
+                    st.results.clear();
+                    inner.work_cv.notify_all();
+                    inner.ready_cv.notify_all();
+                }
+            }));
+        }
+        Self {
+            inner,
+            handles,
+            max_in_flight: (workers * 2).max(2),
+            next_id: 0,
+        }
+    }
+
+    fn submit(&mut self, raw: Vec<u8>, shift: usize, bits: usize, level: u8, crc: u32) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled {
+            return id;
+        }
+        let generation = st.generation;
+        st.queue.push_back(CandidateJob {
+            id,
+            generation,
+            raw,
+            shift,
+            bits,
+            level,
+            crc,
+        });
+        self.inner.work_cv.notify_one();
+        id
+    }
+
+    fn take_result(&mut self, id: u64) -> Option<Vec<u8>> {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            if let Some(res) = st.results.remove(&id) {
+                return res;
+            }
+            if st.cancelled {
+                return None;
+            }
+            st = self
+                .inner
+                .ready_cv
+                .wait(st)
+                .unwrap_or_else(|e| e.into_inner());
+        }
+    }
+
+    fn reset(&mut self) {
+        let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
+        st.queue.clear();
+        st.results.clear();
+    }
+}
+
+impl Drop for CandidatePool {
+    fn drop(&mut self) {
+        {
+            let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            st.cancelled = true;
+            st.queue.clear();
+            st.results.clear();
+            self.inner.work_cv.notify_all();
+            self.inner.ready_cv.notify_all();
+        }
+        for handle in self.handles.drain(..) {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Each candidate boundary is tried as the end of a synthetic one-block
 /// stream. Only a successful decode, including its CRC, accepts it.
 pub(crate) struct Bzip2<R = Reader> {
     input: Bits<R>,
     point: BzPoint,
+    scratch: Vec<u8>,
     output: Vec<u8>,
     pos: usize,
     done: bool,
+    pool: Option<CandidatePool>,
+    in_flight: VecDeque<PendingCandidate>,
+    scan_bit: u64,
+    scan_paused: bool,
+    recorded: Vec<VerifiedBlock>,
+    record_slot: Option<Arc<OnceLock<Vec<VerifiedBlock>>>>,
 }
 
 impl<R: Read + Seek> Bzip2<R> {
     pub(crate) fn new(reader: R, end: u64, at: &BzPoint) -> Result<Self> {
+        Self::new_with_threads(reader, end, at, 1)
+    }
+
+    pub(crate) fn new_with_threads(
+        reader: R,
+        end: u64,
+        at: &BzPoint,
+        threads: usize,
+    ) -> Result<Self> {
         if at.bit / 8 > end
             || !(1..=9).contains(&at.level)
             || (at.stream_start && !at.bit.is_multiple_of(8))
@@ -367,10 +823,27 @@ impl<R: Read + Seek> Bzip2<R> {
         Ok(Self {
             input: Bits::new(reader, end, at.bit)?,
             point: at.clone(),
+            scratch: Vec::new(),
             output: Vec::new(),
             pos: 0,
             done: false,
+            pool: (threads > 1).then(|| CandidatePool::new(threads)),
+            in_flight: VecDeque::new(),
+            scan_bit: at.bit,
+            scan_paused: at.stream_start,
+            recorded: Vec::new(),
+            record_slot: None,
         })
+    }
+
+    fn record_blocks(&mut self, slot: Arc<OnceLock<Vec<VerifiedBlock>>>) {
+        self.record_slot = Some(slot);
+    }
+
+    fn finish_recording(&mut self) {
+        if let Some(slot) = self.record_slot.take() {
+            let _ = slot.set(std::mem::take(&mut self.recorded));
+        }
     }
 
     pub(crate) fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
@@ -418,8 +891,8 @@ impl<R: Read + Seek> Bzip2<R> {
                 let byte = self.input.bit / 8;
                 self.input.ensure(byte)?;
                 self.input.discard_before(byte);
-                self.input.bit = (self.input.base + self.input.bytes.len() as u64) * 8;
-                if self.input.bytes.iter().any(|&b| b != 0) {
+                self.input.bit = (self.input.base + self.input.available() as u64) * 8;
+                if self.input.slice().iter().any(|&b| b != 0) {
                     bail!(
                         "unexpected data follows the compressed data at byte {at}; the archive is damaged and was not changed. Download it again"
                     );
@@ -445,6 +918,8 @@ impl<R: Read + Seek> Bzip2<R> {
         self.point.crc = 0;
         self.point.stream_start = false;
         self.point.bit = self.input.bit;
+        self.scan_bit = self.point.bit;
+        self.scan_paused = false;
         Ok(true)
     }
 
@@ -463,7 +938,95 @@ impl<R: Read + Seek> Bzip2<R> {
         self.point.bit = self.input.bit;
         self.point.stream_start = true;
         self.point.crc = 0;
+        self.scan_bit = self.point.bit;
+        self.scan_paused = true;
         Ok(())
+    }
+
+    /// Scans ahead in `self.input` without disturbing `self.point`, submitting
+    /// candidate block spans to `self.pool` so workers decode them in parallel.
+    fn fill_speculative(&mut self) {
+        let Some(max_in_flight) = self.pool.as_ref().map(|p| p.max_in_flight) else {
+            return;
+        };
+        while !self.scan_paused && self.in_flight.len() < max_in_flight {
+            let start = self.scan_bit;
+            // Need at least 80 bits (48-bit magic + 32-bit CRC) at `start`.
+            let crc_end_byte = (start + 80).div_ceil(8);
+            if crc_end_byte > self.input.end {
+                self.scan_paused = true;
+                break;
+            }
+            if self.input.ensure(crc_end_byte - 1).is_err() {
+                self.scan_paused = true;
+                break;
+            }
+            let Some(magic_hdr) = self.input.peek_bits(start, 48) else {
+                self.scan_paused = true;
+                break;
+            };
+            if magic_hdr != BLOCK {
+                self.scan_paused = true;
+                break;
+            }
+            let Some(crc) = self.input.peek_bits(start + 48, 32) else {
+                self.scan_paused = true;
+                break;
+            };
+            let crc = crc as u32;
+            let limit = start / 8 + u64::from(self.point.level) * 400_000 + 65_536;
+            let mut next = start + 80;
+            let mut byte = next / 8;
+            let found = loop {
+                if byte >= self.input.end || byte > limit {
+                    break None;
+                }
+                if self.input.ensure(byte).is_err() {
+                    break None;
+                }
+                let stop = self.input.base + self.input.available() as u64;
+                let scan_stop = stop.min(limit);
+                if let Some(m) = find_magic(
+                    &self.input.slice()[..(scan_stop - self.input.base) as usize],
+                    self.input.base,
+                    next,
+                ) {
+                    break Some(m);
+                }
+                byte = stop;
+                if byte > limit || byte >= self.input.end {
+                    break None;
+                }
+                next = next.max(stop * 8 - 47);
+            };
+            let Some((candidate, end_magic)) = found else {
+                self.scan_paused = true;
+                break;
+            };
+            let start_byte = (start / 8 - self.input.base) as usize;
+            let end_byte = (candidate.div_ceil(8) - self.input.base) as usize;
+            let raw = self.input.slice()[start_byte..end_byte].to_vec();
+            let id = self.pool.as_mut().expect("pool present").submit(
+                raw,
+                (start % 8) as usize,
+                (candidate - start) as usize,
+                self.point.level,
+                crc,
+            );
+            self.in_flight.push_back(PendingCandidate {
+                id,
+                start_bit: start,
+                end_bit: candidate,
+                magic: end_magic,
+                level: self.point.level,
+                crc,
+            });
+            if end_magic == BLOCK {
+                self.scan_bit = candidate;
+            } else {
+                self.scan_paused = true;
+            }
+        }
     }
 
     fn block(&mut self) -> Result<()> {
@@ -471,8 +1034,59 @@ impl<R: Read + Seek> Bzip2<R> {
         self.pos = 0;
         if self.point.stream_start && !self.header()? {
             self.done = true;
+            self.finish_recording();
             return Ok(());
         }
+
+        if self.pool.is_some() {
+            self.fill_speculative();
+            if let Some(cand) = self.in_flight.pop_front() {
+                let decoded = self
+                    .pool
+                    .as_mut()
+                    .expect("pool present")
+                    .take_result(cand.id);
+                if let Some(data) = decoded {
+                    self.output = data;
+                    self.point.crc = self.point.crc.rotate_left(1) ^ cand.crc;
+                    self.input.bit = cand.end_bit;
+                    self.point.bit = cand.end_bit;
+                    if cand.magic == END {
+                        self.input.take(48)?;
+                        self.trailer()?;
+                    }
+                    self.input.discard_before(self.point.bit / 8);
+                    if self.record_slot.is_some() {
+                        self.recorded.push(VerifiedBlock {
+                            start_bit: cand.start_bit,
+                            end_bit: cand.end_bit,
+                            level: cand.level,
+                            crc: cand.crc,
+                            next_point: self.point.clone(),
+                        });
+                    }
+                    // Keep workers fed while the consumer drains `self.output`.
+                    self.fill_speculative();
+                    return Ok(());
+                }
+                // False signature or damaged block: drop speculative work after
+                // this block and run the exact serial recovery path from `self.point.bit`.
+                self.in_flight.clear();
+                if let Some(pool) = self.pool.as_mut() {
+                    pool.reset();
+                }
+                self.input.bit = self.point.bit;
+                let res = self.block_serial();
+                self.scan_bit = self.point.bit;
+                self.scan_paused = self.point.stream_start;
+                return res;
+            }
+        }
+
+        self.block_serial()
+    }
+
+    fn block_serial(&mut self) -> Result<()> {
         match self.input.take(48)? {
             END => return self.trailer(),
             BLOCK => {}
@@ -483,6 +1097,7 @@ impl<R: Read + Seek> Bzip2<R> {
         }
         let crc = self.input.take(32)? as u32;
         let start = self.point.bit;
+        let level = self.point.level;
         // Keep the source bytes intact. A candidate is aligned only once,
         // when the decoder can prove that the preceding block ends there.
         self.input.discard_before(start / 8);
@@ -493,17 +1108,17 @@ impl<R: Read + Seek> Bzip2<R> {
         // no such bound (table code lengths can be padded with deltas that
         // cancel out), but without one a damaged archive would be buffered
         // whole while looking for a boundary.
-        let limit = start / 8 + u64::from(self.point.level) * 400_000 + 65_536;
+        let limit = start / 8 + u64::from(level) * 400_000 + 65_536;
         // A false signature turns up about once in 2^47 bits, so a block with
         // many was planted to make every one of them a trial decode.
         let mut tries = 0;
         loop {
             self.input.ensure(byte)?;
-            let stop = self.input.base + self.input.bytes.len() as u64;
+            let stop = self.input.base + self.input.available() as u64;
             // A candidate must finish before the byte that trips the limit.
             let scan_stop = stop.min(limit);
             while let Some((candidate, magic)) = find_magic(
-                &self.input.bytes[..(scan_stop - self.input.base) as usize],
+                &self.input.slice()[..(scan_stop - self.input.base) as usize],
                 self.input.base,
                 next,
             ) {
@@ -515,12 +1130,13 @@ impl<R: Read + Seek> Bzip2<R> {
                     );
                 }
                 let offset = (start / 8 - self.input.base) as usize;
-                if decode_block(
-                    &self.input.bytes[offset..],
+                if decode_block_with_scratch(
+                    &self.input.slice()[offset..],
                     (start % 8) as usize,
                     (candidate - start) as usize,
-                    self.point.level,
+                    level,
                     crc,
+                    &mut self.scratch,
                     &mut self.output,
                 )
                 .is_some()
@@ -531,6 +1147,15 @@ impl<R: Read + Seek> Bzip2<R> {
                     if magic == END {
                         self.input.take(48)?;
                         self.trailer()?;
+                    }
+                    if self.record_slot.is_some() {
+                        self.recorded.push(VerifiedBlock {
+                            start_bit: start,
+                            end_bit: candidate,
+                            level,
+                            crc,
+                            next_point: self.point.clone(),
+                        });
                     }
                     return Ok(());
                 }
@@ -551,17 +1176,20 @@ impl<R: Read + Seek> Bzip2<R> {
 /// byte is masked because its unused bits belong to the following block.
 /// The block is decoded into `out`, the decoder's own buffer, so a highly
 /// compressible block is never held twice; `out` is left empty on failure.
-fn decode_block(
+fn decode_block_with_scratch(
     bytes: &[u8],
     shift: usize,
     bits: usize,
     level: u8,
     crc: u32,
+    data: &mut Vec<u8>,
     out: &mut Vec<u8>,
 ) -> Option<()> {
     out.clear();
     let len = bits.div_ceil(8);
-    let mut data = vec![0; 4 + (bits + 80).div_ceil(8)];
+    let total = 4 + (bits + 80).div_ceil(8);
+    data.clear();
+    data.resize(total, 0);
     data[..4].copy_from_slice(&[b'B', b'Z', b'h', b'0' + level]);
     let dest = &mut data[4..4 + len];
     if shift == 0 {
@@ -608,9 +1236,11 @@ fn decode_block(
 
 /// Large reads serve both header fields and the byte scanner. `base` never
 /// precedes the durable point's byte, even when that point is unaligned.
+/// Uses a cursor (`head`) to avoid shifting unread bytes on every block.
 struct Bits<R> {
     reader: R,
     bytes: Vec<u8>,
+    head: usize,
     base: u64,
     bit: u64,
     end: u64,
@@ -624,26 +1254,47 @@ impl<R: Read + Seek> Bits<R> {
         Ok(Self {
             reader,
             bytes: Vec::new(),
+            head: 0,
             base: bit / 8,
             bit,
             end,
         })
     }
 
+    fn slice(&self) -> &[u8] {
+        &self.bytes[self.head..]
+    }
+
+    fn available(&self) -> usize {
+        self.bytes.len() - self.head
+    }
+
     fn discard_before(&mut self, byte: u64) {
         let n = (byte - self.base) as usize;
-        self.bytes.drain(..n);
+        self.head += n;
         self.base = byte;
+        if self.head == self.bytes.len() {
+            self.bytes.clear();
+            self.head = 0;
+        } else if self.head >= (1 << 20) && self.head * 2 >= self.bytes.len() {
+            self.bytes.copy_within(self.head.., 0);
+            self.bytes.truncate(self.bytes.len() - self.head);
+            self.head = 0;
+        }
     }
 
     fn ensure(&mut self, byte: u64) -> Result<()> {
-        while byte >= self.base + self.bytes.len() as u64 {
-            let offset = self.base + self.bytes.len() as u64;
+        while byte >= self.base + self.available() as u64 {
+            let offset = self.base + self.available() as u64;
             let n = (self.end.saturating_sub(offset)).min(1 << 20) as usize;
             if n == 0 {
                 bail!(
                     "the bzip2 data ends early or is damaged (no CRC-checked boundary); the archive was not changed. Download it again"
                 );
+            }
+            if self.head > 0 && self.head == self.bytes.len() {
+                self.bytes.clear();
+                self.head = 0;
             }
             let start = self.bytes.len();
             self.bytes.resize(start + n, 0);
@@ -652,6 +1303,26 @@ impl<R: Read + Seek> Bits<R> {
                 .context("reading the bzip2 archive; check that all volumes are available")?;
         }
         Ok(())
+    }
+
+    fn peek_bits(&self, mut bit: u64, n: usize) -> Option<u64> {
+        let end_byte = (bit + n as u64).div_ceil(8);
+        if end_byte > self.base + self.available() as u64 || bit / 8 < self.base {
+            return None;
+        }
+        let slice = self.slice();
+        let mut value = 0u64;
+        let mut left = n;
+        while left > 0 {
+            let byte = (bit / 8 - self.base) as usize;
+            let skip = (bit % 8) as usize;
+            let count = left.min(8 - skip);
+            value = (value << count)
+                | u64::from((slice[byte] >> (8 - skip - count)) & (0xff >> (8 - count)));
+            bit += count as u64;
+            left -= count;
+        }
+        Some(value)
     }
 
     fn take(&mut self, n: usize) -> Result<u64> {
@@ -669,7 +1340,7 @@ impl<R: Read + Seek> Bits<R> {
             let count = left.min(8 - skip);
             value = (value << count)
                 | u64::from(
-                    (self.bytes[(byte - self.base) as usize] >> (8 - skip - count))
+                    (self.slice()[(byte - self.base) as usize] >> (8 - skip - count))
                         & (0xff >> (8 - count)),
                 );
             self.bit += count as u64;
@@ -953,5 +1624,147 @@ mod tests {
         point.crc ^= 1;
         let err = decode(&mut decoder(&bytes, &point), 65536).unwrap_err();
         assert!(format!("{err:#}").contains("combined CRC mismatch"));
+    }
+
+    #[test]
+    fn parallel_decode_matches_serial_and_caches_block_map() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-bz2-par-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("multi.tar.bz2");
+
+        // Build a multi-block tar.bz2 (level 1 = 100 KiB blocks) with >5 blocks.
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for i in 0..8u8 {
+                let data: Vec<u8> = (0..120_000usize)
+                    .map(|j| ((j.wrapping_mul(31) ^ (i as usize * 17)) & 0xff) as u8)
+                    .collect();
+                let mut header = tar::Header::new_gnu();
+                header.set_size(data.len() as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("file-{i}.bin"), &data[..])
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let mut enc = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::new(1));
+        std::io::Write::write_all(&mut enc, &tar_bytes).unwrap();
+        let bz2_bytes = enc.finish().unwrap();
+        std::fs::write(&path, &bz2_bytes).unwrap();
+
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let opened = open(&storage, None).unwrap();
+        let solid = opened.format.solid().unwrap();
+
+        type WalkResult = (Vec<(String, Vec<u8>)>, Vec<(u64, u32, u64)>);
+        let walk_all = |threads: usize| -> WalkResult {
+            let mut w = solid.walk_with_threads(None, threads).unwrap();
+            let mut entries = Vec::new();
+            let mut points = Vec::new();
+            let mut cur_name: Option<String> = None;
+            let mut cur_buf = Vec::new();
+            loop {
+                match w.next(65536).unwrap() {
+                    super::super::targz::Event::Entry { item, .. } => {
+                        if let Some(name) = cur_name.take() {
+                            entries.push((name, std::mem::take(&mut cur_buf)));
+                        }
+                        cur_name = Some(item.path.to_string_lossy().into_owned());
+                    }
+                    super::super::targz::Event::Data(b) => cur_buf.extend_from_slice(b),
+                    super::super::targz::Event::FileEnd => {}
+                    super::super::targz::Event::Point => {
+                        let p = w.point().unwrap();
+                        points.push((p.bit, p.crc, p.written));
+                    }
+                    super::super::targz::Event::End => {
+                        if let Some(name) = cur_name.take() {
+                            entries.push((name, std::mem::take(&mut cur_buf)));
+                        }
+                        break;
+                    }
+                }
+            }
+            (entries, points)
+        };
+
+        let (entries_1, points_1) = walk_all(1);
+        let (entries_4, points_4) = walk_all(4);
+        assert_eq!(entries_1.len(), 8);
+        assert_eq!(entries_1, entries_4);
+        assert!(points_1.len() >= 4, "expected multi-block resume points");
+        assert_eq!(points_1, points_4);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parallel_decode_handles_concatenated_streams() {
+        let data1: Vec<u8> = (0..150_000usize)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 3)) & 0xff) as u8)
+            .collect();
+        let data2: Vec<u8> = (0..150_000usize)
+            .map(|i| ((i.wrapping_mul(53) ^ (i >> 5) ^ 0x5a) & 0xff) as u8)
+            .collect();
+        let mut part1 = Vec::new();
+        {
+            let mut enc = bzip2::write::BzEncoder::new(&mut part1, bzip2::Compression::new(1));
+            std::io::Write::write_all(&mut enc, &data1).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut part2 = Vec::new();
+        {
+            let mut enc = bzip2::write::BzEncoder::new(&mut part2, bzip2::Compression::new(1));
+            std::io::Write::write_all(&mut enc, &data2).unwrap();
+            enc.finish().unwrap();
+        }
+        let mut combined = part1;
+        combined.extend_from_slice(&part2);
+
+        let len = combined.len() as u64;
+        let read_all = |bz: &mut Bzip2<Cursor<Vec<u8>>>| -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let n = bz.read(&mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        };
+        let mut serial =
+            Bzip2::new_with_threads(Cursor::new(combined.clone()), len, &BzPoint::start(), 1)
+                .unwrap();
+        let mut parallel =
+            Bzip2::new_with_threads(Cursor::new(combined), len, &BzPoint::start(), 4).unwrap();
+        let recorded = Arc::new(OnceLock::new());
+        parallel.record_blocks(Arc::clone(&recorded));
+        let out_1 = read_all(&mut serial);
+        let out_4 = read_all(&mut parallel);
+        assert_eq!(out_1.len(), 300_000);
+        assert_eq!(out_1, out_4);
+        assert!(recorded.get().unwrap().len() >= 4);
+    }
+
+    #[test]
+    fn candidate_pool_reset_drops_stale_results() {
+        let mut pool = CandidatePool::new(2);
+        // Submit a dummy invalid candidate, then immediately reset so any
+        // in-flight worker finishing the old generation must drop its result.
+        let _old_id = pool.submit(vec![0u8; 32], 0, 64, 1, 0);
+        pool.reset();
+        // Give workers a brief moment to finish the old job.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let st = pool.inner.state.lock().unwrap();
+        assert!(
+            st.results.is_empty(),
+            "stale generation result leaked into pool results"
+        );
     }
 }

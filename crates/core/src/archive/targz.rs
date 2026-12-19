@@ -739,6 +739,10 @@ impl Format for TarGz {
     fn solid(&self) -> Option<&dyn SolidStream> {
         Some(&self.solid)
     }
+
+    fn verified_on_open(&self) -> bool {
+        true
+    }
 }
 
 impl SolidStream for Solid {
