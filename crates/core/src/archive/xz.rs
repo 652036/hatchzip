@@ -322,10 +322,13 @@ fn parse_stream_end<R: Read + Seek>(
     for (unpadded, _) in records.iter().rev() {
         // The block's body is its unpadded size without the check, and the
         // block padding rounds it up to four bytes for the next block.
-        if *unpadded < cs {
-            return Err(invalid("an index record is smaller than the check"));
-        }
-        let total = (unpadded - cs).div_ceil(4) * 4 + cs;
+        let total = unpadded
+            .checked_sub(cs)
+            .ok_or_else(|| invalid("an index record is smaller than the check"))?
+            .div_ceil(4)
+            .checked_mul(4)
+            .and_then(|body| body.checked_add(cs))
+            .ok_or_else(|| invalid("an index record overflows"))?;
         if total > pos {
             return Err(invalid(
                 "the index records do not fit the space of the stream",
@@ -421,7 +424,11 @@ fn validate_block<R: Read + Seek>(
     if size_byte[0] == 0 || header_len > 1024 {
         return Err(invalid("a block header size is out of range"));
     }
-    if header_len + cs + 1 > unpadded {
+    let min_unpadded = header_len
+        .checked_add(cs)
+        .and_then(|n| n.checked_add(1))
+        .ok_or_else(|| invalid("a block header size overflows"))?;
+    if min_unpadded > unpadded {
         return Err(invalid("a block header does not fit its index record"));
     }
     let mut header = vec![0u8; header_len as usize];
@@ -439,7 +446,10 @@ fn validate_block<R: Read + Seek>(
     if flags & 0x3C != 0 {
         return Err(invalid("reserved bits are set in a block header"));
     }
-    let comp_len = unpadded - header_len - cs;
+    let comp_len = unpadded
+        .checked_sub(header_len)
+        .and_then(|n| n.checked_sub(cs))
+        .ok_or_else(|| invalid("a block header does not fit its index record"))?;
     if flags & 0x40 != 0 && cur.varint()? != comp_len {
         return Err(invalid(
             "a block header's compressed size lies against the index",
@@ -476,15 +486,21 @@ fn validate_block<R: Read + Seek>(
         return Err(invalid("LZMA2 must be the block's last filter"));
     }
 
-    let data_off = off + header_len;
+    let data_off = off
+        .checked_add(header_len)
+        .ok_or_else(|| invalid("a block data offset overflows"))?;
     let block_pad = (4 - comp_len % 4) % 4;
+    let check_off = data_off
+        .checked_add(comp_len)
+        .and_then(|n| n.checked_add(block_pad))
+        .ok_or_else(|| invalid("a block check offset overflows"))?;
     Ok(Block {
         header_off: off,
         header_len,
         data_off,
         comp_len,
         uncomp_len,
-        check_off: data_off + comp_len + block_pad,
+        check_off,
         unpadded,
         filters,
         validated: true,
@@ -583,7 +599,7 @@ impl<'a> Cur<'a> {
                 return Ok(v);
             }
             shift += 7;
-            if shift > 63 {
+            if shift >= 63 {
                 return Err(invalid("a multibyte integer overflows 63 bits"));
             }
         }
@@ -775,5 +791,63 @@ mod tests {
     #[test]
     fn crc32_matches_the_known_vector() {
         assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+    }
+
+    #[test]
+    fn varint_accepts_63_bit_max_and_rejects_ten_bytes() {
+        // Maximum 9-byte multibyte integer (2^63 - 1) per XZ spec 1.2.
+        let max_valid = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F];
+        let mut cur = Cur::new(&max_valid);
+        assert_eq!(cur.varint().unwrap(), 0x7FFF_FFFF_FFFF_FFFF);
+        assert!(cur.rest().is_empty());
+
+        // A 10-byte varint sets the continuation bit on the 9th byte and must fail.
+        let ten_bytes = [0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01];
+        let err = Cur::new(&ten_bytes).varint().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+    }
+
+    fn crafted_single_record_stream(unpadded_varint: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&HEADER_MAGIC);
+        out.extend_from_slice(&[0x00, 0x00]); // Check::None
+        out.extend_from_slice(&crc32(&[0x00, 0x00]).to_le_bytes());
+
+        let mut index_body = vec![0x00, 0x01]; // indicator + 1 record
+        index_body.extend_from_slice(unpadded_varint);
+        index_body.push(0x00); // uncomp = 0
+        while index_body.len() % 4 != 0 {
+            index_body.push(0x00);
+        }
+        let index_crc = crc32(&index_body);
+        let index_len = index_body.len() + 4;
+        out.extend_from_slice(&index_body);
+        out.extend_from_slice(&index_crc.to_le_bytes());
+
+        let backward = ((index_len / 4) - 1) as u32;
+        let mut footer_body = Vec::with_capacity(6);
+        footer_body.extend_from_slice(&backward.to_le_bytes());
+        footer_body.extend_from_slice(&[0x00, 0x00]);
+        out.extend_from_slice(&crc32(&footer_body).to_le_bytes());
+        out.extend_from_slice(&footer_body);
+        out.extend_from_slice(&FOOTER_MAGIC);
+        out
+    }
+
+    #[test]
+    fn crafted_stream_with_overflowing_varints_fails_cleanly() {
+        // 44-byte stream with a 10-byte varint encoding u64::MAX.
+        let ten_byte = crafted_single_record_stream(&[
+            0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01,
+        ]);
+        assert_eq!(ten_byte.len(), 44);
+        let err = Xz::parse(&mut Cursor::new(&ten_byte), ten_byte.len() as u64).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
+
+        // Valid 9-byte max varint (2^63 - 1) must be rejected by bounds check without overflowing.
+        let nine_byte =
+            crafted_single_record_stream(&[0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x7F]);
+        let err = Xz::parse(&mut Cursor::new(&nine_byte), nine_byte.len() as u64).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData, "{err}");
     }
 }

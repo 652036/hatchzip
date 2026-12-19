@@ -487,7 +487,8 @@ fn find_eocd(t: &[u8]) -> Option<usize> {
 fn zip64_end_in(t: &[u8], locator: usize) -> Option<usize> {
     (0..locator.saturating_sub(55)).rev().find(|&i| {
         u32_at(t, i) == Some(ZIP64_EOCD)
-            && u64_at(t, i + 4).is_some_and(|n| i as u64 + 12 + n == locator as u64)
+            && u64_at(t, i + 4).and_then(|n| (i as u64).checked_add(12)?.checked_add(n))
+                == Some(locator as u64)
     })
 }
 
@@ -1787,5 +1788,44 @@ mod tests {
         assert!(err.contains("appears more than once"), "{err}");
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zip64_end_in_handles_overflowing_size_and_valid_records() {
+        let make_zip64_tail = |size_of_zip64_eocd: u64| {
+            let mut buf = Vec::with_capacity(98);
+            buf.extend_from_slice(&ZIP64_EOCD.to_le_bytes());
+            buf.extend_from_slice(&size_of_zip64_eocd.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 44]);
+            buf.extend_from_slice(&ZIP64_LOCATOR.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 16]);
+            buf.extend_from_slice(&EOCD.to_le_bytes());
+            buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            buf.extend_from_slice(&0xFFFFu16.to_le_bytes());
+            buf.extend_from_slice(&[0u8; 14]);
+            buf
+        };
+
+        // Crafted sizes that would overflow `i + 12 + n` must return None.
+        for bad_size in [u64::MAX, u64::MAX - 11] {
+            let tail = make_zip64_tail(bad_size);
+            assert_eq!(zip64_end_in(&tail, 56), None);
+        }
+
+        // Valid 56-byte ZIP64 EOCD record (12 + 44 == 56) is found at offset 0.
+        let valid_tail = make_zip64_tail(44);
+        assert_eq!(zip64_end_in(&valid_tail, 56), Some(0));
+
+        // Opening a 98-byte crafted ZIP with size_of_zip64_eocd = u64::MAX
+        // must fail cleanly instead of panicking in refuse_lone_segment.
+        let path = std::env::temp_dir().join(format!(
+            "hatchzip-zip64-overflow-{}.zip",
+            std::process::id()
+        ));
+        std::fs::write(&path, make_zip64_tail(u64::MAX)).unwrap();
+        let storage = Storage::open(&path, false).unwrap();
+        let err = refuse_lone_segment(&storage).unwrap_err();
+        let _ = std::fs::remove_file(&path);
+        assert!(format!("{err:#}").contains("split ZIP"), "{err:#}");
     }
 }
