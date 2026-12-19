@@ -112,7 +112,21 @@ impl Solid {
     pub fn walk_with_threads(&self, from: Option<&Resume>, threads: usize) -> Result<Walker> {
         let same_start = match (&self.from, from) {
             (None, None) => true,
-            (Some(a), Some(b)) => a.bit == b.bit,
+            (Some(a), Some(b)) => {
+                a.bit == b.bit
+                    && a.crc == b.crc
+                    && match (a.stream.as_deref(), b.stream.as_deref()) {
+                        (Some(sa), Some(sb)) => {
+                            sa.kind == sb.kind
+                                && sa.level == sb.level
+                                && sa.combined_crc == sb.combined_crc
+                                && sa.member_start == sb.member_start
+                                && sa.tar_pos == sb.tar_pos
+                        }
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
             _ => false,
         };
         let cached = same_start.then(|| self.blocks.get().cloned()).flatten();
@@ -596,6 +610,7 @@ impl BzPoint {
 
 struct CandidateJob {
     id: u64,
+    generation: u64,
     raw: Vec<u8>,
     shift: usize,
     bits: usize,
@@ -615,6 +630,7 @@ struct PendingCandidate {
 struct PoolState {
     queue: VecDeque<CandidateJob>,
     results: BTreeMap<u64, Option<Vec<u8>>>,
+    generation: u64,
     cancelled: bool,
 }
 
@@ -641,6 +657,7 @@ impl CandidatePool {
             state: Mutex::new(PoolState {
                 queue: VecDeque::new(),
                 results: BTreeMap::new(),
+                generation: 0,
                 cancelled: false,
             }),
             work_cv: Condvar::new(),
@@ -650,37 +667,49 @@ impl CandidatePool {
         for _ in 0..workers {
             let inner = Arc::clone(&inner);
             handles.push(thread::spawn(move || {
-                let mut scratch = Vec::new();
-                loop {
-                    let job = {
+                let run = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let mut scratch = Vec::new();
+                    loop {
+                        let job = {
+                            let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                if st.cancelled {
+                                    return;
+                                }
+                                if let Some(job) = st.queue.pop_front() {
+                                    break job;
+                                }
+                                st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                            }
+                        };
+                        let mut out = Vec::new();
+                        let decoded = decode_block_with_scratch(
+                            &job.raw,
+                            job.shift,
+                            job.bits,
+                            job.level,
+                            job.crc,
+                            &mut scratch,
+                            &mut out,
+                        )
+                        .map(|()| out);
                         let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            if st.cancelled {
-                                return;
-                            }
-                            if let Some(job) = st.queue.pop_front() {
-                                break job;
-                            }
-                            st = inner.work_cv.wait(st).unwrap_or_else(|e| e.into_inner());
+                        if st.cancelled {
+                            return;
                         }
-                    };
-                    let mut out = Vec::new();
-                    let decoded = decode_block_with_scratch(
-                        &job.raw,
-                        job.shift,
-                        job.bits,
-                        job.level,
-                        job.crc,
-                        &mut scratch,
-                        &mut out,
-                    )
-                    .map(|()| out);
-                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if st.cancelled {
-                        return;
+                        if job.generation == st.generation {
+                            st.results.insert(job.id, decoded);
+                            inner.ready_cv.notify_one();
+                        }
                     }
-                    st.results.insert(job.id, decoded);
-                    inner.ready_cv.notify_one();
+                }));
+                if run.is_err() {
+                    let mut st = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    st.cancelled = true;
+                    st.queue.clear();
+                    st.results.clear();
+                    inner.work_cv.notify_all();
+                    inner.ready_cv.notify_all();
                 }
             }));
         }
@@ -696,8 +725,13 @@ impl CandidatePool {
         let id = self.next_id;
         self.next_id += 1;
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        if st.cancelled {
+            return id;
+        }
+        let generation = st.generation;
         st.queue.push_back(CandidateJob {
             id,
+            generation,
             raw,
             shift,
             bits,
@@ -714,6 +748,9 @@ impl CandidatePool {
             if let Some(res) = st.results.remove(&id) {
                 return res;
             }
+            if st.cancelled {
+                return None;
+            }
             st = self
                 .inner
                 .ready_cv
@@ -724,6 +761,7 @@ impl CandidatePool {
 
     fn reset(&mut self) {
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+        st.generation = st.generation.wrapping_add(1);
         st.queue.clear();
         st.results.clear();
     }
@@ -1712,5 +1750,21 @@ mod tests {
         assert_eq!(out_1.len(), 300_000);
         assert_eq!(out_1, out_4);
         assert!(recorded.get().unwrap().len() >= 4);
+    }
+
+    #[test]
+    fn candidate_pool_reset_drops_stale_results() {
+        let mut pool = CandidatePool::new(2);
+        // Submit a dummy invalid candidate, then immediately reset so any
+        // in-flight worker finishing the old generation must drop its result.
+        let _old_id = pool.submit(vec![0u8; 32], 0, 64, 1, 0);
+        pool.reset();
+        // Give workers a brief moment to finish the old job.
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let st = pool.inner.state.lock().unwrap();
+        assert!(
+            st.results.is_empty(),
+            "stale generation result leaked into pool results"
+        );
     }
 }
