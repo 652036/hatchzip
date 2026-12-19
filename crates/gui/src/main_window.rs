@@ -24,7 +24,7 @@ use crate::settings::{self, AfterExtracting, Appearance, Destination, Settings};
 use crate::settings_window as sw;
 use crate::task::Task;
 use crate::text::{self, gb_text, parse_gb, plan_view};
-use crate::work::{Request, sentence};
+use crate::work::{Request, SharedJob, sentence};
 use crate::{
     AboutWindow, MainWindow, Messages, Mode, Palette, Phase, PlanView, Screen, SettingsWindow,
     TaskView, Theme, locale, platform, shell,
@@ -130,10 +130,6 @@ fn load(archive: &Path, password: Option<String>, reads: &Arc<Reads>) -> Result<
         password,
     })
 }
-
-/// Plan threads lock it while they work; the UI thread only swaps in a new
-/// one, so it never waits on them.
-type SharedJob = Arc<Mutex<Option<Job>>>;
 
 // Slint's plural selector is an int; the formatted count is passed separately.
 fn plural_count(n: usize) -> i32 {
@@ -458,6 +454,9 @@ fn wire(ui: &MainWindow, app: &Rc<App>) {
             (Some(tree), Ok(index)) => tree.choose(index, mode),
             _ => return,
         };
+        if mode == 0 {
+            return;
+        }
         let ui = a.ui();
         ui.set_selection_count(plural_count(count));
         ui.set_selection_text(
@@ -1196,6 +1195,7 @@ impl App {
             existing: self.settings.borrow().existing_files,
             only: None,
             nested: None,
+            job: None,
         };
         let mut task = Task::extract(&self.name.borrow(), Some(&output), keep);
         if self.mode.get() == Mode::Resume && self.selected_run.get() {
@@ -1204,19 +1204,16 @@ impl App {
         self.start_extraction(task, request);
     }
 
-    fn start_extraction(&self, task: Task, request: Request) {
+    fn start_extraction(&self, task: Task, mut request: Request) {
         self.runner.clear_queue();
         // A new run may open the folder once more.
         self.folder_opened.set(false);
-        // On Windows our read handle would block the exclusive one the
-        // extraction takes, so the worker closes it first, waiting out any
-        // plan still being worked out.
+        // Hand the open read-only job to the worker so it waits for any
+        // in-flight space plan and promotes the handle in place without
+        // re-opening the archive.
         let job = self.job.replace(SharedJob::default());
-        self.runner.start_after(
-            move || drop(job.lock().map(|mut j| j.take())),
-            task,
-            request,
-        );
+        request.set_job(job);
+        self.runner.start(task, request);
     }
 
     /// Asks where the rows chosen in the tree go, starting where the whole
@@ -1280,6 +1277,7 @@ impl App {
             existing: self.settings.borrow().existing_files,
             only: Some(only),
             nested: None,
+            job: None,
         };
         let task = Task::extract(&self.name.borrow(), Some(&output), true).selecting();
         self.start_extraction(task, request);
@@ -1445,6 +1443,7 @@ impl App {
         let request = Request::Test {
             archive,
             password: self.password.borrow().clone(),
+            job: Some(self.job.borrow().clone()),
         };
         self.runner.start(Task::test(&self.name.borrow()), request);
     }

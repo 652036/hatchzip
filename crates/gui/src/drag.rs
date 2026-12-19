@@ -15,9 +15,10 @@
 //! entry is extracted next to it and moved into place.
 
 use std::fs;
+use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
@@ -215,31 +216,251 @@ pub fn extract_all(drag: &Drag, work: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Coordinates all file promises from one drag gesture so the archive is
+/// opened and extracted once into a shared staging folder on the destination
+/// volume instead of once per promised entry.
+#[allow(dead_code)] // Only the platforms with file promises use it.
+pub struct PromiseBatch {
+    source: Source,
+    state: Mutex<BatchInner>,
+}
+
+#[allow(dead_code)]
+struct BatchInner {
+    stage: BatchStage,
+    remaining: usize,
+    pending_entries: Vec<PathBuf>,
+}
+
+#[allow(dead_code)]
+enum BatchStage {
+    Pending,
+    Ready(PathBuf),
+    Failed(BatchError),
+    Cleaned,
+}
+
+#[allow(dead_code)]
+enum BatchError {
+    NoSpace,
+    Other(String),
+}
+
+#[allow(dead_code)]
+impl BatchError {
+    fn to_error(&self) -> anyhow::Error {
+        match self {
+            Self::NoSpace => NoSpace.into(),
+            Self::Other(msg) => anyhow::anyhow!("{msg}"),
+        }
+    }
+}
+
+#[allow(dead_code)]
+impl BatchInner {
+    fn drop_pending(&mut self, entry: &Path) {
+        if let Some(pos) = self.pending_entries.iter().position(|e| e == entry) {
+            self.pending_entries.remove(pos);
+        }
+    }
+
+    fn finish_one(&mut self) -> Result<()> {
+        self.remaining = self.remaining.saturating_sub(1);
+        if self.remaining == 0
+            && let BatchStage::Ready(work) = std::mem::replace(&mut self.stage, BatchStage::Cleaned)
+        {
+            fs::remove_dir_all(&work).with_context(|| format!("removing {}", work.display()))?;
+        }
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+impl PromiseBatch {
+    pub fn new(source: Source, entries: Vec<PathBuf>) -> Self {
+        let remaining = entries.len();
+        Self {
+            source,
+            state: Mutex::new(BatchInner {
+                stage: BatchStage::Pending,
+                remaining,
+                pending_entries: entries,
+            }),
+        }
+    }
+
+    /// Writes `entry` to `dest` from the batch's shared staging folder,
+    /// extracting all remaining entries in the batch on the first promise
+    /// request.
+    pub fn write(&self, entry: &Path, dest: &Path) -> Result<()> {
+        if dest.symlink_metadata().is_ok() {
+            let mut inner = self.state.lock().expect("drag batch lock poisoned");
+            inner.drop_pending(entry);
+            let _ = inner.finish_one();
+            bail!("{} already exists", dest.display());
+        }
+        let Some(parent) = dest.parent() else {
+            let mut inner = self.state.lock().expect("drag batch lock poisoned");
+            inner.drop_pending(entry);
+            let _ = inner.finish_one();
+            bail!("{} has no folder to go in", dest.display());
+        };
+        let mut inner = self.state.lock().expect("drag batch lock poisoned");
+        let work = match &inner.stage {
+            BatchStage::Pending => {
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let work = parent.join(format!(
+                    ".{PREFIX}{}-{}",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let to_extract = inner.pending_entries.clone();
+                match extract(&self.source, &to_extract, &work) {
+                    Ok(_) => {
+                        inner.stage = BatchStage::Ready(work.clone());
+                        work
+                    }
+                    Err(e) => {
+                        let _ = fs::remove_dir_all(&work);
+                        let err = if e.is::<NoSpace>() {
+                            BatchError::NoSpace
+                        } else {
+                            BatchError::Other(format!("{e:#}"))
+                        };
+                        inner.stage = BatchStage::Failed(err);
+                        inner.remaining = inner.remaining.saturating_sub(1);
+                        return Err(e);
+                    }
+                }
+            }
+            BatchStage::Ready(work) => work.clone(),
+            BatchStage::Failed(err) => {
+                let err = err.to_error();
+                inner.remaining = inner.remaining.saturating_sub(1);
+                return Err(err);
+            }
+            BatchStage::Cleaned => {
+                bail!("drag staging folder was already cleaned up");
+            }
+        };
+        let from = extracted(&work, entry);
+        let moved = move_entry(&from, dest)
+            .with_context(|| format!("moving {} to {}", from.display(), dest.display()));
+        let cleanup = inner.finish_one();
+        moved?;
+        cleanup
+    }
+
+    /// Records that one promise in the batch will not be written (for example,
+    /// when a drop target had no file URL), removing it from pending extraction
+    /// and cleaning up staging once none remain.
+    pub fn skip_one(&self, entry: &Path) {
+        if let Ok(mut inner) = self.state.lock() {
+            inner.drop_pending(entry);
+            let _ = inner.finish_one();
+        }
+    }
+}
+
+#[allow(dead_code)]
+fn move_entry(from: &Path, dest: &Path) -> io::Result<()> {
+    match fs::rename(from, dest) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::CrossesDevices => copy_and_remove(from, dest),
+        Err(e) => Err(e),
+    }
+}
+
+#[allow(dead_code)]
+fn copy_and_remove(from: &Path, dest: &Path) -> io::Result<()> {
+    let meta = fs::symlink_metadata(from)?;
+    copy_recursive(from, dest, &meta)?;
+    if meta.is_dir() {
+        fs::remove_dir_all(from)
+    } else {
+        fs::remove_file(from)
+    }
+}
+
+#[allow(dead_code)]
+fn copy_recursive(from: &Path, dest: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    if meta.file_type().is_symlink() {
+        copy_symlink(from, dest)
+    } else if meta.is_dir() {
+        fs::create_dir(dest)?;
+        let res = (|| -> io::Result<()> {
+            for entry in fs::read_dir(from)? {
+                let entry = entry?;
+                let child_from = entry.path();
+                let child_dest = dest.join(entry.file_name());
+                let child_meta = fs::symlink_metadata(&child_from)?;
+                copy_recursive(&child_from, &child_dest, &child_meta)?;
+            }
+            let _ = fs::set_permissions(dest, meta.permissions());
+            Ok(())
+        })();
+        if let Err(e) = res {
+            let _ = fs::remove_dir_all(dest);
+            return Err(e);
+        }
+        Ok(())
+    } else {
+        let mut src = fs::File::open(from)?;
+        let mut dst = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dest)?;
+        if let Err(e) = io::copy(&mut src, &mut dst) {
+            drop(dst);
+            let _ = fs::remove_file(dest);
+            return Err(e);
+        }
+        let _ = dst.set_permissions(meta.permissions());
+        Ok(())
+    }
+}
+
+#[cfg(unix)]
+#[allow(dead_code)]
+fn copy_symlink(from: &Path, dest: &Path) -> io::Result<()> {
+    let target = fs::read_link(from)?;
+    std::os::unix::fs::symlink(&target, dest)
+}
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+fn copy_symlink(from: &Path, dest: &Path) -> io::Result<()> {
+    use std::io::Write;
+    let target = fs::read_link(from)?;
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(dest)?;
+    if let Err(e) = dst.write_all(target.to_string_lossy().as_bytes()) {
+        drop(dst);
+        let _ = fs::remove_file(dest);
+        return Err(e);
+    }
+    Ok(())
+}
+
+impl Drop for PromiseBatch {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.state.lock()
+            && let BatchStage::Ready(work) =
+                std::mem::replace(&mut inner.stage, BatchStage::Cleaned)
+        {
+            let _ = fs::remove_dir_all(&work);
+        }
+    }
+}
+
 /// Writes `entry` to `dest`, a path that does not exist yet, as the Finder
 /// asks for a file promise: extracts it into a hidden folder next to `dest`,
 /// on the same disk, then moves it into place and removes the folder.
 #[allow(dead_code)] // Only the platforms with file promises use it.
 pub fn write_promise(source: &Source, entry: &Path, dest: &Path) -> Result<()> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    if dest.symlink_metadata().is_ok() {
-        bail!("{} already exists", dest.display());
-    }
-    let Some(parent) = dest.parent() else {
-        bail!("{} has no folder to go in", dest.display());
-    };
-    let work = parent.join(format!(
-        ".{PREFIX}{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    let result = extract(source, &[entry.to_path_buf()], &work).and_then(|_| {
-        let from = extracted(&work, entry);
-        fs::rename(&from, dest)
-            .with_context(|| format!("moving {} to {}", from.display(), dest.display()))
-    });
-    let cleaned = fs::remove_dir_all(&work);
-    result?;
-    cleaned.with_context(|| format!("removing {}", work.display()))
+    PromiseBatch::new(source.clone(), vec![entry.to_path_buf()]).write(entry, dest)
 }
 
 /// Removes this process's folder of dragged entries. Called when the app
@@ -472,5 +693,224 @@ mod tests {
         expected.push("a");
         expected.push("b.txt");
         assert_eq!(extracted(work, Path::new("a/b.txt")), expected);
+    }
+
+    #[test]
+    fn promise_batch_opens_archive_once_for_multiple_entries_and_cleans_up() {
+        state_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_zip(dir.path());
+        let dest_dir = dir.path().join("Desktop");
+        fs::create_dir(&dest_dir).unwrap();
+
+        let entries = vec![
+            PathBuf::from("game/readme.txt"),
+            PathBuf::from("game/data/0.bin"),
+            PathBuf::from("game/data/1.bin"),
+            PathBuf::from("game/data/2.bin"),
+        ];
+        let batch = PromiseBatch::new(source(&archive), entries.clone());
+        let opens_before = session::open_count();
+        for entry in &entries {
+            let dest = dest_dir.join(entry.file_name().unwrap());
+            batch.write(entry, &dest).unwrap();
+        }
+        assert_eq!(
+            session::open_count() - opens_before,
+            1,
+            "batched promises must open the archive only once"
+        );
+        assert_eq!(fs::read(dest_dir.join("readme.txt")).unwrap(), b"hello\n");
+        for i in 0..3u8 {
+            assert_eq!(
+                fs::read(dest_dir.join(format!("{i}.bin"))).unwrap(),
+                vec![i; 10_000]
+            );
+        }
+        let mut names: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            ["0.bin", "1.bin", "2.bin", "readme.txt"],
+            "shared staging folder must be removed once all promises finish"
+        );
+    }
+
+    #[test]
+    fn promise_batch_cleans_up_staging_on_error_and_partial_drop() {
+        state_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_zip(dir.path());
+        let dest_dir = dir.path().join("Desktop");
+        fs::create_dir(&dest_dir).unwrap();
+
+        // Missing entry fails extraction once, cleans up staging, and fails remaining promises
+        // without reopening the archive.
+        let batch = PromiseBatch::new(
+            source(&archive),
+            vec![PathBuf::from("game/readme.txt"), PathBuf::from("missing")],
+        );
+        let opens_before = session::open_count();
+        assert!(
+            batch
+                .write(Path::new("game/readme.txt"), &dest_dir.join("readme.txt"))
+                .is_err()
+        );
+        assert!(
+            batch
+                .write(Path::new("missing"), &dest_dir.join("missing"))
+                .is_err()
+        );
+        assert_eq!(session::open_count() - opens_before, 1);
+        assert_eq!(fs::read_dir(&dest_dir).unwrap().count(), 0);
+
+        // If Finder cancels after 1 of 2 promises, dropping the batch cleans up staging.
+        {
+            let batch = PromiseBatch::new(
+                source(&archive),
+                vec![
+                    PathBuf::from("game/readme.txt"),
+                    PathBuf::from("game/data/0.bin"),
+                ],
+            );
+            batch
+                .write(Path::new("game/readme.txt"), &dest_dir.join("readme.txt"))
+                .unwrap();
+        }
+        let names: Vec<_> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["readme.txt"], "staging removed on batch drop");
+    }
+
+    #[test]
+    fn promise_batch_skips_preexisting_entries_without_extracting_them() {
+        state_dir();
+        let dir = tempfile::tempdir().unwrap();
+        let archive = make_zip(dir.path());
+        let dest_dir = dir.path().join("Desktop");
+        fs::create_dir(&dest_dir).unwrap();
+
+        // Pre-create the first target so its promise is skipped before staging
+        // extraction runs. Using a nonexistent archive entry name proves it is
+        // removed from pending_entries before extract() is called.
+        let existing_dest = dest_dir.join("already.txt");
+        fs::write(&existing_dest, b"keep-me").unwrap();
+        let batch = PromiseBatch::new(
+            source(&archive),
+            vec![
+                PathBuf::from("not-in-archive.txt"),
+                PathBuf::from("also-skipped.txt"),
+                PathBuf::from("game/readme.txt"),
+            ],
+        );
+
+        let err = batch
+            .write(Path::new("not-in-archive.txt"), &existing_dest)
+            .unwrap_err();
+        assert!(err.to_string().contains("already exists"), "{err:#}");
+        batch.skip_one(Path::new("also-skipped.txt"));
+
+        let opens_before = session::open_count();
+        batch
+            .write(Path::new("game/readme.txt"), &dest_dir.join("readme.txt"))
+            .unwrap();
+        assert_eq!(session::open_count() - opens_before, 1);
+        assert_eq!(fs::read(&existing_dest).unwrap(), b"keep-me");
+        assert_eq!(fs::read(dest_dir.join("readme.txt")).unwrap(), b"hello\n");
+    }
+
+    #[test]
+    fn copy_and_remove_moves_files_and_directories() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let src_file = dir.path().join("src.txt");
+        let dst_file = dir.path().join("dst.txt");
+        fs::write(&src_file, b"payload").unwrap();
+        copy_and_remove(&src_file, &dst_file).unwrap();
+        assert!(!src_file.exists());
+        assert_eq!(fs::read(&dst_file).unwrap(), b"payload");
+
+        let src_dir = dir.path().join("src_dir");
+        fs::create_dir_all(src_dir.join("nested")).unwrap();
+        fs::write(src_dir.join("a.txt"), b"alpha").unwrap();
+        fs::write(src_dir.join("nested/b.txt"), b"beta").unwrap();
+        let dst_dir = dir.path().join("dst_dir");
+        copy_and_remove(&src_dir, &dst_dir).unwrap();
+        assert!(!src_dir.exists());
+        assert_eq!(fs::read(dst_dir.join("a.txt")).unwrap(), b"alpha");
+        assert_eq!(fs::read(dst_dir.join("nested/b.txt")).unwrap(), b"beta");
+    }
+
+    #[test]
+    fn copy_and_remove_preserves_preexisting_dest_on_race() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Racing pre-existing file must not be overwritten or deleted.
+        let src_file = dir.path().join("src.txt");
+        let dst_file = dir.path().join("existing.txt");
+        fs::write(&src_file, b"new").unwrap();
+        fs::write(&dst_file, b"keep-file").unwrap();
+        let err = copy_and_remove(&src_file, &dst_file).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&dst_file).unwrap(), b"keep-file");
+        assert!(src_file.exists());
+
+        // Racing pre-existing directory must not be deleted.
+        let src_dir = dir.path().join("src_dir");
+        fs::create_dir(&src_dir).unwrap();
+        fs::write(src_dir.join("new.txt"), b"new").unwrap();
+        let dst_dir = dir.path().join("existing_dir");
+        fs::create_dir(&dst_dir).unwrap();
+        fs::write(dst_dir.join("keep.txt"), b"keep-dir").unwrap();
+        let err = copy_and_remove(&src_dir, &dst_dir).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(dst_dir.join("keep.txt")).unwrap(), b"keep-dir");
+        assert!(src_dir.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_and_remove_recreates_symlinks_without_following() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_file = dir.path().join("target.txt");
+        fs::write(&target_file, b"target-data").unwrap();
+        let target_dir = dir.path().join("target_dir");
+        fs::create_dir(&target_dir).unwrap();
+
+        let src_dir = dir.path().join("src_links");
+        fs::create_dir(&src_dir).unwrap();
+        std::os::unix::fs::symlink(&target_file, src_dir.join("file_link")).unwrap();
+        std::os::unix::fs::symlink(&target_dir, src_dir.join("dir_link")).unwrap();
+        std::os::unix::fs::symlink("missing/target", src_dir.join("broken_link")).unwrap();
+
+        let dst_dir = dir.path().join("dst_links");
+        copy_and_remove(&src_dir, &dst_dir).unwrap();
+        assert!(!src_dir.exists());
+
+        for (name, expected_target) in [
+            ("file_link", target_file.as_path()),
+            ("dir_link", target_dir.as_path()),
+            ("broken_link", Path::new("missing/target")),
+        ] {
+            let p = dst_dir.join(name);
+            let meta = fs::symlink_metadata(&p).unwrap();
+            assert!(meta.file_type().is_symlink(), "{name} must stay a symlink");
+            assert_eq!(fs::read_link(&p).unwrap(), expected_target);
+        }
+
+        // Racing pre-existing destination for a symlink must not be deleted.
+        let src_link = dir.path().join("one_link");
+        std::os::unix::fs::symlink(&target_file, &src_link).unwrap();
+        let existing = dir.path().join("existing_for_link");
+        fs::write(&existing, b"keep-me").unwrap();
+        let err = copy_and_remove(&src_link, &existing).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&existing).unwrap(), b"keep-me");
+        assert!(fs::symlink_metadata(&src_link).is_ok());
     }
 }

@@ -1,6 +1,7 @@
 //! Opening an archive for extraction and working out whether it fits. Shared
 //! by the command line and the GUI, so the two never disagree.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -12,6 +13,15 @@ use crate::archive::storage::{self, Reads, Storage};
 use crate::engine::Job;
 use crate::fsutil;
 use crate::journal::{Journal, Paths, Plan};
+
+thread_local! {
+    static OPEN_COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+/// How many times [`open`] has been called on the current thread.
+pub fn open_count() -> usize {
+    OPEN_COUNT.with(Cell::get)
+}
 
 /// The first volume of the archive and where its journal lives. Paths are
 /// made absolute so a resume works from any directory.
@@ -186,6 +196,7 @@ pub fn open(
     password: Option<&str>,
     reads: &Arc<Reads>,
 ) -> Result<State> {
+    OPEN_COUNT.with(|c| c.set(c.get() + 1));
     if paths.exists() {
         let (mut journal, tail) = Journal::load(paths)?;
         // With every entry out, or the archive gone, this is no resume: it
@@ -244,21 +255,7 @@ pub fn open(
     if let Some(given) = only {
         job.select(given)?;
     }
-    let output = match output {
-        Output::Named(o) => std::path::absolute(o)?,
-        // A folder worked out from the archive's name, like the default
-        // one, may be a link the archive's supplier put there.
-        Output::Computed(o) => {
-            let output = std::path::absolute(o)?;
-            refuse_linked_default(&output)?;
-            output
-        }
-        Output::Default => {
-            let output = default_output(primary);
-            refuse_linked_default(&output)?;
-            output
-        }
-    };
+    let output = resolve_output(primary, output)?;
     check_path_lengths(&job, &output)?;
     if writable {
         check_no_links_on_the_way(&job, &output)?;
@@ -266,6 +263,70 @@ pub fn open(
         job.check_case(&output)?;
     }
     Ok(State::Fresh(job, output))
+}
+
+fn resolve_output(primary: &Path, output: Output) -> Result<PathBuf> {
+    match output {
+        Output::Named(o) => std::path::absolute(o).map_err(Into::into),
+        // A folder worked out from the archive's name, like the default
+        // one, may be a link the archive's supplier put there.
+        Output::Computed(o) => {
+            let output = std::path::absolute(o)?;
+            refuse_linked_default(&output)?;
+            Ok(output)
+        }
+        Output::Default => {
+            let output = default_output(primary);
+            refuse_linked_default(&output)?;
+            Ok(output)
+        }
+    }
+}
+
+/// Whether a read-only `job` opened earlier is still valid to reuse for
+/// testing `primary` without re-opening the archive.
+pub fn can_reuse_for_test(job: &Job, primary: &Path, paths: &Paths) -> bool {
+    job.is_fresh()
+        && job.selection().is_none()
+        && job.storage.primary() == primary
+        && !paths.exists()
+        && job.storage.matches_disk()
+}
+
+/// Promotes a read-only fresh `job` in place for writable extraction, running
+/// every check a fresh writable [`open`] performs. Returns `Ok(None)` if the
+/// archive or journal state on disk changed since the initial open, signalling
+/// the caller to fall back to a full open.
+pub fn promote_for_extract(
+    mut job: Job,
+    primary: &Path,
+    paths: &Paths,
+    output: Output,
+    only: Option<&[PathBuf]>,
+) -> Result<Option<(Job, PathBuf)>> {
+    if !can_reuse_for_test(&job, primary, paths) {
+        return Ok(None);
+    }
+    if !job.storage.upgrade_writable()? {
+        return Ok(None);
+    }
+    // Re-check after acquiring the exclusive lock so a modification between
+    // the initial check and lock acquisition falls back to a fresh open.
+    if paths.exists() || !job.storage.matches_disk() {
+        return Ok(None);
+    }
+    if job.format_name == crate::archive::SPLIT_ZIP {
+        paths.check_stub()?;
+    }
+    if let Some(given) = only {
+        job.select(given)?;
+    }
+    let output = resolve_output(primary, output)?;
+    check_path_lengths(&job, &output)?;
+    check_no_links_on_the_way(&job, &output)?;
+    check_collisions(&job, &output)?;
+    job.check_case(&output)?;
+    Ok(Some((job, output)))
 }
 
 /// With the first part of a split archive gone, a run that never journaled
