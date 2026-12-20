@@ -574,7 +574,14 @@ pub(super) fn end_state(state: &State) -> Result<Event<'static>> {
 pub(super) fn resumed_state(s: &StreamPoint, written: u64) -> Result<(State, Option<(Item, u64)>)> {
     Ok(match &s.at {
         TarAt::Boundary => (State::Header(Vec::new()), None),
-        TarAt::Skip { left } => (State::Skip(*left), None),
+        TarAt::Skip { left } => {
+            if s.tar_pos.checked_add(*left).is_none() {
+                bail!(
+                    "the journal's resume point is inconsistent; the archive will not be modified"
+                );
+            }
+            (State::Skip(*left), None)
+        }
         TarAt::End => (State::Trailer, None),
         TarAt::File {
             path,
@@ -585,15 +592,19 @@ pub(super) fn resumed_state(s: &StreamPoint, written: u64) -> Result<(State, Opt
         } => {
             let done = s.tar_pos.checked_sub(*data_start);
             let safe = safe_path(&path.to_string_lossy()).as_ref() == Some(path);
+            let span = size.checked_next_multiple_of(512);
+            let valid_span = span.is_some_and(|sp| data_start.checked_add(sp).is_some());
             if done != Some(written)
                 || written > *size
                 || !safe
+                || !valid_span
                 || size.checked_next_multiple_of(4096).is_none()
             {
                 bail!(
                     "the journal's resume point is inconsistent; the archive will not be modified"
                 );
             }
+            let span = span.expect("checked above");
             let item = Item {
                 path: path.clone(),
                 size: *size,
@@ -601,11 +612,6 @@ pub(super) fn resumed_state(s: &StreamPoint, written: u64) -> Result<(State, Opt
                 mode: *mode,
                 mtime: mtime.and_then(fsutil::from_epoch_secs),
             };
-            let span = size.checked_next_multiple_of(512).ok_or_else(|| {
-                anyhow!(
-                    "the journal's resume point is inconsistent; the archive will not be modified"
-                )
-            })?;
             let state = State::File {
                 item: item.clone(),
                 data_start: *data_start,
@@ -706,8 +712,11 @@ pub fn open(storage: &Arc<Storage>, from: Option<&Resume>) -> Result<Opened> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    storage.expect_reads(storage.original_len() - from.map_or(0, |r| r.bit / 8));
-    let (items, profile) = super::scan(&solid, from)
+    let remaining = storage
+        .original_len()
+        .saturating_sub(from.map_or(0, |r| r.bit / 8));
+    storage.expect_reads(remaining);
+    let (items, profile) = super::scan(&solid, from, remaining)
         .map_err(|e| anyhow::Error::new(super::Damaged(e)))
         .with_context(|| format!("checking {name} (nothing was changed)"))?;
     solid.profile = profile;
@@ -945,22 +954,8 @@ mod tests {
     #[test]
     fn tar_pos_overflow_in_resume_returns_error() {
         let data = [0u8; 512];
-        for (at, written) in [
-            (TarAt::Boundary, 0),
-            (TarAt::Skip { left: 16 }, 0),
-            (TarAt::End, 0),
-            (
-                TarAt::File {
-                    path: PathBuf::from("file.bin"),
-                    size: 16,
-                    mode: None,
-                    mtime: None,
-                    data_start: u64::MAX,
-                },
-                0,
-            ),
-        ] {
-            let resume = resume_with(u64::MAX, written, at);
+        for at in [TarAt::Boundary, TarAt::End] {
+            let resume = resume_with(u64::MAX, 0, at);
             let mut stream = TarStream::new(
                 SliceFeed {
                     data: &data,
@@ -969,14 +964,8 @@ mod tests {
                 Some(&resume),
             )
             .unwrap();
-            // For TarAt::File the first call emits the resumed Entry event;
-            // the next call reads data and must fail cleanly on tar_pos overflow.
-            let err = loop {
-                match stream.next(16) {
-                    Ok(Event::Entry { .. }) => continue,
-                    Ok(_) => panic!("expected tar_pos overflow error"),
-                    Err(e) => break e,
-                }
+            let Err(err) = stream.next(16) else {
+                panic!("expected tar_pos overflow error");
             };
             assert!(format!("{err:#}").contains("overflows"), "{err:#}");
         }
@@ -1069,5 +1058,45 @@ mod tests {
         };
         let err = stream.point().unwrap_err();
         assert!(format!("{err:#}").contains("precedes"), "{err:#}");
+    }
+
+    #[test]
+    fn resumed_state_rejects_overflowing_sizes_and_skips() {
+        let point_with = |tar_pos: u64, at: TarAt| StreamPoint {
+            kind: CodecKind::Gzip,
+            member_start: true,
+            member_crc: 0,
+            member_len: 0,
+            window: Vec::new(),
+            block: 0,
+            level: None,
+            combined_crc: None,
+            tar_pos,
+            at,
+        };
+        let file = |size: u64, data_start: u64| TarAt::File {
+            path: PathBuf::from("marker.txt"),
+            size,
+            mode: None,
+            mtime: None,
+            data_start,
+        };
+
+        // Sizes that overflow `checked_next_multiple_of(4096)` (or `512`).
+        for size in [u64::MAX, u64::MAX - 510, u64::MAX - 511] {
+            let err = resumed_state(&point_with(512, file(size, 512)), 0)
+                .err()
+                .unwrap();
+            assert!(format!("{err:#}").contains("inconsistent"), "{err:#}");
+        }
+        // Largest valid multiple of 4096 (and 512), but `data_start + span` overflows.
+        let max_aligned = u64::MAX - 4095;
+        assert!(resumed_state(&point_with(4096, file(max_aligned, 4096)), 0).is_err());
+        // With `data_start = 0`, `span` fits and `pad == 0`.
+        assert!(resumed_state(&point_with(0, file(max_aligned, 0)), 0).is_ok());
+
+        // `TarAt::Skip` whose remaining bytes overflow `tar_pos`.
+        assert!(resumed_state(&point_with(u64::MAX - 10, TarAt::Skip { left: 100 }), 0).is_err());
+        assert!(resumed_state(&point_with(512, TarAt::Skip { left: 512 }), 0).is_ok());
     }
 }

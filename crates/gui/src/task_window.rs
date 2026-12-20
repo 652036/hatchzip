@@ -99,6 +99,7 @@ pub(crate) fn job_for(
                 existing: settings.existing_files,
                 only: None,
                 nested: None,
+                job: None,
             },
         ),
         None => (
@@ -106,6 +107,7 @@ pub(crate) fn job_for(
             Request::Test {
                 archive,
                 password: None,
+                job: None,
             },
         ),
     }
@@ -142,6 +144,7 @@ pub(crate) fn nested_job(
             existing: Existing::Ask,
             only: None,
             nested: Some(written),
+            job: None,
         },
     )
 }

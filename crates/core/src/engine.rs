@@ -125,6 +125,8 @@ pub struct Job {
     case_clashes: Box<CaseClashes>,
     /// The entries chosen, when only some are extracted.
     only: Option<Only>,
+    /// True for a fresh open, false for a resumed job.
+    fresh: bool,
 }
 
 /// The entries an extraction is limited to. `units` then holds only units
@@ -425,6 +427,7 @@ impl Job {
         let point = journal.resume.as_ref();
         let opened = archive::open(&storage, Some((&journal.format, tail, point)), password)?;
         let mut job = Self::build(storage, opened, journal.committed_len)?;
+        job.fresh = false;
         if let Some(only) = &journal.only {
             // The selection never streams, so it never leaves a point.
             if journal.resume.is_some() {
@@ -450,6 +453,15 @@ impl Job {
                 );
             }
             job.resume = Some(r.clone());
+            if let Some(item) = job.open_entry()
+                && (r.written > item.size || r.written.checked_next_multiple_of(4096).is_none())
+            {
+                bail!(
+                    "the journal of {} records a resume offset past the end of its entry. \
+                     The archive will not be modified",
+                    job.storage.primary().display()
+                );
+            }
         }
         // The last run committed a batch but stopped before truncating. Cut
         // only once everything above agrees with the journal: one that does
@@ -461,6 +473,20 @@ impl Job {
     }
 
     fn build(storage: Arc<Storage>, opened: archive::Opened, top: u64) -> Result<Self> {
+        Self::build_with_limits(
+            storage,
+            opened,
+            top,
+            archive::ScanLimits::from_env().max_entries,
+        )
+    }
+
+    fn build_with_limits(
+        storage: Arc<Storage>,
+        opened: archive::Opened,
+        top: u64,
+        max_entries: Option<usize>,
+    ) -> Result<Self> {
         let mut units = opened.units;
         // Units from `top` up were extracted by an earlier run. Ones that
         // start at or past the end of the file never existed, and dropping
@@ -484,10 +510,22 @@ impl Job {
                  could destroy data before it is extracted; extraction refused"
             );
         }
-        let total = units
-            .iter()
-            .flat_map(|u| &u.items)
-            .try_fold(0u64, |sum, i| sum.checked_add(i.size));
+        let mut count = 0usize;
+        let mut total = Some(0u64);
+        for item in units.iter().flat_map(|u| &u.items) {
+            count += 1;
+            if let Some(limit) = max_entries
+                && count > limit
+            {
+                return Err(archive::Damaged(anyhow!(
+                    "this archive contains more than {limit} entries, which exceeds the supported \
+                     limit (set HATCHZIP_MAX_SCAN_ENTRIES to raise or 0 to disable). Nothing was \
+                     modified"
+                ))
+                .into());
+            }
+            total = total.and_then(|sum| sum.checked_add(item.size));
+        }
         if total.is_none_or(|t| t > MAX_TOTAL_SIZE) {
             return Err(archive::Damaged(anyhow!(
                 "the file sizes recorded in this archive add up to more than any disk can hold, \
@@ -525,7 +563,13 @@ impl Job {
             started: false,
             case_clashes: Box::default(),
             only: None,
+            fresh: true,
         })
+    }
+
+    /// Whether this job came from a fresh open rather than resuming a journal.
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
     }
 
     /// Limits a fresh job to the entries at `given` and everything inside
@@ -1157,12 +1201,11 @@ impl Job {
         let dest = out.join(&item.path);
         [part_path(&dest), dest]
             .iter()
-            .find_map(|p| fs::metadata(p).ok())
+            .find_map(|p| fs::symlink_metadata(p).ok().filter(|m| m.is_file()))
             .map_or(0, |m| {
-                m.len()
-                    .checked_next_multiple_of(4096)
-                    .unwrap_or(u64::MAX)
-                    .saturating_sub(r.written.checked_next_multiple_of(4096).unwrap_or(u64::MAX))
+                let on_disk = m.len().checked_next_multiple_of(4096).unwrap_or(u64::MAX);
+                let written = r.written.checked_next_multiple_of(4096).unwrap_or(u64::MAX);
+                on_disk.saturating_sub(written)
             })
     }
 
@@ -3335,6 +3378,37 @@ mod tests {
         assert!(idx.picks(Path::new("a.txt")));
         assert!(idx.picks(Path::new("sub/b.txt")));
         assert!(!idx.picks(Path::new("other.txt")));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn past_resume_point_handles_overflow_and_ignores_non_files() {
+        let (dir, storage) = storage("past-resume-overflow");
+        let out = dir.join("out");
+        fs::create_dir_all(&out).unwrap();
+        let file = out.join("marker.txt");
+        fs::write(&file, b"hello").unwrap();
+
+        let mut job = Job::build(
+            storage.clone(),
+            opened(vec![unit(10, "marker.txt", 5)], 40),
+            64,
+        )
+        .unwrap();
+        job.resume = Some(Resume {
+            unit: 10,
+            written: u64::MAX,
+            bit: 0,
+            crc: 0,
+            stream: None,
+        });
+        assert_eq!(job.past_resume_point(&out), 0);
+
+        // A directory at the entry path must not be counted as a partial file.
+        fs::remove_file(&file).unwrap();
+        fs::create_dir(&file).unwrap();
+        job.resume.as_mut().unwrap().written = 0;
+        assert_eq!(job.past_resume_point(&out), 0);
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -3519,6 +3593,36 @@ mod tests {
         let large_msg = format!("{err_large:#}");
         assert!(large_msg.contains("larger"), "{large_msg}");
         assert!(!second_called, "should stop early when read > item.size");
+    }
+
+    #[test]
+    fn too_many_entries_are_refused() {
+        let (dir, storage) = storage("too-many-entries");
+        let make_unit = || Unit {
+            start: 0,
+            key: 0,
+            items: (0..=128)
+                .map(|i| Item {
+                    path: PathBuf::from(format!("f{i}")),
+                    size: 0,
+                    kind: Kind::File,
+                    mode: None,
+                    mtime: None,
+                })
+                .collect(),
+            encrypted: false,
+        };
+        let err = Job::build_with_limits(
+            Arc::clone(&storage),
+            opened(vec![make_unit()], 40),
+            64,
+            Some(128),
+        )
+        .err()
+        .unwrap();
+        assert!(err.is::<archive::Damaged>(), "{err:#}");
+        assert!(Job::build_with_limits(storage, opened(vec![make_unit()], 40), 64, None).is_ok());
+        fs::remove_dir_all(&dir).unwrap();
     }
 }
 

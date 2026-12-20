@@ -324,6 +324,13 @@ impl Solid {
             parse_frames(&mut reader, storage.original_len(), from_byte)
                 .context("reading the zstd stream's structure")?
         };
+        if from_index
+            .checked_add(frames.len() as u64)
+            .and_then(|n| n.checked_add(1))
+            .is_none()
+        {
+            bail!("the journal's resume point is inconsistent; the archive will not be modified");
+        }
         // A resume reads the same container, so it meets the same refusals;
         // a journal that names a frame this build cannot decode fails here
         // rather than halfway into the stream.
@@ -384,10 +391,13 @@ pub fn open(storage: &Arc<Storage>, from: Option<&Resume>) -> Result<Opened> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    storage.expect_reads(storage.original_len() - from.map_or(0, |r| r.bit / 8));
+    let remaining = storage
+        .original_len()
+        .saturating_sub(from.map_or(0, |r| r.bit / 8));
+    storage.expect_reads(remaining);
     let read = (|| -> Result<(Solid, Vec<Item>, Profile)> {
         let solid = Solid::new(storage.clone(), from)?;
-        let (items, profile) = super::scan(&solid, from)?;
+        let (items, profile) = super::scan(&solid, from, remaining)?;
         Ok((solid, items, profile))
     })();
     // Unsupported is not damage: the archive is valid, this build just does
@@ -445,7 +455,7 @@ impl Format for TarZst {
         let frames = &self.solid.frames;
         // On a resume, frames before the point were punched away, but the
         // count they contributed is in the journal.
-        let whole = self.solid.from_index + (frames.len() as u64) < 2;
+        let whole = self.solid.from_index.saturating_add(frames.len() as u64) < 2;
         let unchecked = frames.iter().any(|f| !f.checksum);
         Some(match (whole, unchecked) {
             (true, true) => String::from(
@@ -650,14 +660,14 @@ impl ZstdFeed {
         }
     }
 
+    fn frame_number(&self) -> u64 {
+        self.base
+            .saturating_add(self.frame as u64)
+            .saturating_add(1)
+    }
+
     fn build(&self) -> Result<zstd::stream::read::Decoder<'static, BufReader<Bytes>>> {
-        build_zstd_decoder(
-            &self.storage,
-            &self.frames[self.frame],
-            self.base
-                .saturating_add(self.frame as u64)
-                .saturating_add(1),
-        )
+        build_zstd_decoder(&self.storage, &self.frames[self.frame], self.frame_number())
     }
 
     /// The frame just ended: consume and verify what is left of it, then
@@ -668,9 +678,7 @@ impl ZstdFeed {
             decoder.finish_frame().with_context(|| {
                 format!(
                     "the archive's zstd frame {} is damaged or fails its checksum",
-                    self.base
-                        .saturating_add(self.frame as u64)
-                        .saturating_add(1)
+                    self.frame_number()
                 )
             })?;
         }
@@ -704,9 +712,7 @@ impl ZstdFeed {
                 .with_context(|| {
                     format!(
                         "decoding zstd frame {}; the archive is damaged",
-                        self.base
-                            .saturating_add(self.frame as u64)
-                            .saturating_add(1)
+                        self.frame_number()
                     )
                 })?;
             if n == 0 {
@@ -733,9 +739,7 @@ impl ZstdFeed {
                 .with_context(|| {
                     format!(
                         "reading the end of zstd frame {}; the archive is damaged",
-                        self.base
-                            .saturating_add(self.frame as u64)
-                            .saturating_add(1)
+                        self.frame_number()
                     )
                 })?;
             if more == 0 {
@@ -817,11 +821,19 @@ impl Feed for ZstdFeed {
             .frames
             .get(self.frame)
             .ok_or_else(|| anyhow!("the stream has no zstd frame a resume point could follow"))?;
+        let bit = f
+            .start
+            .checked_mul(8)
+            .ok_or_else(|| anyhow!("the zstd frame offset overflows"))?;
+        let block = self
+            .base
+            .checked_add(self.frame as u64)
+            .ok_or_else(|| anyhow!("the zstd frame index overflows"))?;
         Ok(Resume {
             unit: 0,
             written,
             // Frame starts are whole bytes.
-            bit: f.start * 8,
+            bit,
             crc: 0,
             stream: Some(Box::new(StreamPoint {
                 kind: CodecKind::Zstd,
@@ -829,7 +841,7 @@ impl Feed for ZstdFeed {
                 member_crc: 0,
                 member_len: 0,
                 window: Vec::new(),
-                block: self.base.saturating_add(self.frame as u64),
+                block,
                 level: None,
                 combined_crc: None,
                 tar_pos,
@@ -1403,5 +1415,35 @@ mod tests {
         assert!(!serial.is_empty());
         assert_eq!(serial, parallel);
         assert_eq!(serial, fallback);
+    }
+
+    #[test]
+    fn solid_rejects_overflowing_resume_block_index() {
+        let (_dir, storage) = storage_of("two", "two");
+        for block in [u64::MAX, u64::MAX - 1] {
+            let point = Resume {
+                unit: 0,
+                written: 0,
+                bit: 0,
+                crc: 0,
+                stream: Some(Box::new(StreamPoint {
+                    kind: CodecKind::Zstd,
+                    member_start: false,
+                    member_crc: 0,
+                    member_len: 0,
+                    window: Vec::new(),
+                    block,
+                    level: None,
+                    combined_crc: None,
+                    tar_pos: 0,
+                    at: TarAt::Boundary,
+                })),
+            };
+            let err = Solid::new(storage.clone(), Some(&point)).err().unwrap();
+            assert!(
+                format!("{err:#}").contains("inconsistent"),
+                "block={block}: {err:#}"
+            );
+        }
     }
 }

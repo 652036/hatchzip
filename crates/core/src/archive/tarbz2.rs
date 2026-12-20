@@ -45,19 +45,23 @@ const MAX_CANDIDATES: u32 = 64;
 const NO_STREAM: &str = "the file does not start with a bzip2 stream; the archive is damaged and was not changed. Download it again";
 
 fn find_magic(bytes: &[u8], base: u64, from_bit: u64) -> Option<(u64, u64)> {
-    let mut next = from_bit.max(base * 8);
+    let base_bit = base.checked_mul(8)?;
+    let mut next = from_bit.max(base_bit);
     if bytes.len() < 6 {
         return None;
     }
-    let last = (base + bytes.len() as u64) * 8 - 48;
+    let last = base
+        .checked_add(bytes.len() as u64)?
+        .checked_mul(8)?
+        .checked_sub(48)?;
     if next > last {
         return None;
     }
-    let mut pair = (next.div_ceil(16) * 2 - base) as usize;
+    let mut pair = (next.div_ceil(16).checked_mul(2)?.checked_sub(base)?) as usize;
     while pair + 1 < bytes.len() {
         let value = usize::from(u16::from_be_bytes([bytes[pair], bytes[pair + 1]]));
         if MAGIC_PAIRS[value / 64] & (1 << (value % 64)) != 0 {
-            let bit = (base + pair as u64) * 8;
+            let bit = base.checked_add(pair as u64)?.checked_mul(8)?;
             // Five whole bytes guarantee an even-offset pair in every magic.
             // Its first such pair tests its start before any later match;
             // the cursor prevents overlapping pairs from testing starts twice.
@@ -432,8 +436,11 @@ pub fn open(storage: &Arc<Storage>, from: Option<&Resume>) -> Result<Opened> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    storage.expect_reads(storage.original_len() - from.map_or(0, |r| r.bit / 8));
-    let (items, profile) = super::scan(&solid, from)
+    let remaining = storage
+        .original_len()
+        .saturating_sub(from.map_or(0, |r| r.bit / 8));
+    storage.expect_reads(remaining);
+    let (items, profile) = super::scan(&solid, from, remaining)
         .map_err(|e| anyhow::Error::new(super::Damaged(e)))
         .with_context(|| format!("checking {name} (nothing was changed)"))?;
     solid.profile = profile;
@@ -811,7 +818,10 @@ impl<R: Read + Seek> Bzip2<R> {
         at: &BzPoint,
         threads: usize,
     ) -> Result<Self> {
-        if at.bit / 8 > end
+        let end_bit = end.checked_mul(8).ok_or_else(|| {
+            anyhow!("the archive length overflows bzip2 bit indexing; the archive was not changed")
+        })?;
+        if at.bit > end_bit
             || !(1..=9).contains(&at.level)
             || (at.stream_start && !at.bit.is_multiple_of(8))
             || (at.stream_start && at.crc != 0)
@@ -870,7 +880,7 @@ impl<R: Read + Seek> Bzip2<R> {
         // The end of the file or zero padding only ends an archive after a
         // stream, or an empty or zeroed file would pass as an empty archive.
         let none_yet = self.input.bit == 0;
-        if self.input.bit == self.input.end * 8 {
+        if self.input.bit == self.input.end_bit {
             if none_yet {
                 bail!(NO_STREAM);
             }
@@ -887,11 +897,18 @@ impl<R: Read + Seek> Bzip2<R> {
             }
             // Check zero padding a chunk at a time and drop each one, so a
             // long padded tail costs no more memory than one chunk.
-            while self.input.bit < self.input.end * 8 {
+            while self.input.bit < self.input.end_bit {
                 let byte = self.input.bit / 8;
                 self.input.ensure(byte)?;
                 self.input.discard_before(byte);
-                self.input.bit = (self.input.base + self.input.available() as u64) * 8;
+                self.input.bit = self
+                    .input
+                    .base
+                    .checked_add(self.input.available() as u64)
+                    .and_then(|b| b.checked_mul(8))
+                    .ok_or_else(|| {
+                        anyhow!("the bzip2 stream offset overflows; the archive was not changed")
+                    })?;
                 if self.input.slice().iter().any(|&b| b != 0) {
                     bail!(
                         "unexpected data follows the compressed data at byte {at}; the archive is damaged and was not changed. Download it again"
@@ -1167,7 +1184,13 @@ impl<R: Read + Seek> Bzip2<R> {
                 );
             }
             // A signature in the final 47 bits may finish in the next chunk.
-            next = next.max(stop * 8 - 47);
+            let tail = stop
+                .checked_mul(8)
+                .ok_or_else(|| {
+                    anyhow!("the bzip2 stream offset overflows; the archive was not changed")
+                })?
+                .saturating_sub(47);
+            next = next.max(tail);
         }
     }
 }
@@ -1244,10 +1267,14 @@ struct Bits<R> {
     base: u64,
     bit: u64,
     end: u64,
+    end_bit: u64,
 }
 
 impl<R: Read + Seek> Bits<R> {
     fn new(mut reader: R, end: u64, bit: u64) -> Result<Self> {
+        let end_bit = end.checked_mul(8).ok_or_else(|| {
+            anyhow!("the archive length overflows bzip2 bit indexing; the archive was not changed")
+        })?;
         reader
             .seek(SeekFrom::Start(bit / 8))
             .context("seeking to the bzip2 resume point")?;
@@ -1258,6 +1285,7 @@ impl<R: Read + Seek> Bits<R> {
             base: bit / 8,
             bit,
             end,
+            end_bit,
         })
     }
 
@@ -1326,7 +1354,7 @@ impl<R: Read + Seek> Bits<R> {
     }
 
     fn take(&mut self, n: usize) -> Result<u64> {
-        if n as u64 > (self.end * 8).saturating_sub(self.bit) {
+        if n as u64 > self.end_bit.saturating_sub(self.bit) {
             bail!(
                 "the bzip2 data ends early or is damaged (no CRC-checked boundary); the archive was not changed. Download it again"
             );
@@ -1611,6 +1639,26 @@ mod tests {
             format!("{err:#}").contains("false block signatures"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn bzip2_rejects_overflowing_archive_length_and_bit() {
+        for end in [1u64 << 61, u64::MAX] {
+            let err = Bzip2::new(Cursor::new(Vec::<u8>::new()), end, &BzPoint::start())
+                .err()
+                .unwrap();
+            assert!(
+                format!("{err:#}").contains("overflows bzip2 bit indexing"),
+                "{end}: {err:#}"
+            );
+        }
+        let past_end = BzPoint {
+            bit: 801,
+            stream_start: false,
+            crc: 0,
+            level: 1,
+        };
+        assert!(Bzip2::new(Cursor::new(vec![0u8; 100]), 100, &past_end).is_err());
     }
 
     #[test]
