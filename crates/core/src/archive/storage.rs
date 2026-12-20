@@ -5,8 +5,9 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
 
@@ -28,11 +29,45 @@ pub struct Tail {
     pub bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    mtime: SystemTime,
+    id: platform::FileId,
+}
+
+fn stamp_path(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let mtime = meta.modified().ok()?;
+    let id = platform::file_id(path).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        mtime,
+        id,
+    })
+}
+
+fn stamp_file(file: &File) -> Option<FileStamp> {
+    let meta = file.metadata().ok()?;
+    let mtime = meta.modified().ok()?;
+    let id = platform::file_id_of(file).ok()?;
+    Some(FileStamp {
+        len: meta.len(),
+        mtime,
+        id,
+    })
+}
+
 pub struct Storage {
     parts: Arc<[Part]>,
-    /// The first part stays open and locked for the whole run, so two runs
-    /// can't eat the same archive.
-    first: File,
+    /// File length, modification time, and platform file identity recorded
+    /// when each part was opened, used to check whether the archive changed
+    /// on disk before reusing a read-only handle.
+    part_stamps: Arc<[Option<FileStamp>]>,
+    /// The first part stays open and locked for the whole writable run, so
+    /// two runs can't eat the same archive. `None` while read-only so no OS
+    /// handle blocks a later exclusive open on Windows.
+    first: Mutex<Option<File>>,
     /// Set for an extraction that keeps the archive. Every method that
     /// changes the archive's bytes refuses from then on, so a bug elsewhere
     /// can't cost the user an archive they asked to keep.
@@ -71,11 +106,17 @@ impl Storage {
     pub fn open(path: &Path, writable: bool) -> Result<Self> {
         let paths = volume_set(path)?;
         let mut parts = Vec::with_capacity(paths.len());
+        let mut stamps = Vec::with_capacity(paths.len());
         let mut start = 0;
         for p in paths {
-            let len = fs::metadata(&p)
-                .with_context(|| format!("reading {}", p.display()))?
-                .len();
+            let meta = fs::metadata(&p).with_context(|| format!("reading {}", p.display()))?;
+            let len = meta.len();
+            let stamp = meta
+                .modified()
+                .ok()
+                .zip(platform::file_id(&p).ok())
+                .map(|(mtime, id)| FileStamp { len, mtime, id });
+            stamps.push(stamp);
             parts.push(Part {
                 path: p,
                 start,
@@ -83,14 +124,16 @@ impl Storage {
             });
             start += len;
         }
-        Self::with_parts(parts, writable)
+        Self::with_parts(parts, stamps, writable)
     }
 
     /// Reopens a set whose original layout was recorded in the journal.
     pub fn from_parts(recorded: &[(PathBuf, u64)], writable: bool) -> Result<Self> {
         let mut parts = Vec::with_capacity(recorded.len());
+        let mut stamps = Vec::with_capacity(recorded.len());
         let mut start = 0;
         for (path, len) in recorded {
+            stamps.push(stamp_path(path));
             parts.push(Part {
                 path: path.clone(),
                 start,
@@ -98,48 +141,108 @@ impl Storage {
             });
             start += len;
         }
-        Self::with_parts(parts, writable)
+        Self::with_parts(parts, stamps, writable)
     }
 
-    fn with_parts(parts: Vec<Part>, writable: bool) -> Result<Self> {
-        // Extracting in place shrinks and deletes the volumes. Through a
-        // link, that would happen to whatever file it points to, which need
-        // not be an archive at all.
-        if writable {
-            for p in &parts {
-                if fs::symlink_metadata(&p.path).is_ok_and(|m| m.is_symlink()) {
-                    bail!(
-                        "{} is a link. HatchZip changes the archive file itself, so open the file \
-                         the link points to instead. Nothing was modified",
-                        p.path.display()
-                    );
-                }
-            }
-        }
+    fn with_parts(
+        parts: Vec<Part>,
+        stamps: Vec<Option<FileStamp>>,
+        writable: bool,
+    ) -> Result<Self> {
         let path = &parts[0].path;
         let first = if writable {
-            platform::open_exclusive(path).map_err(|e| match e.kind() {
-                io::ErrorKind::WouldBlock => {
-                    anyhow!(
-                        "{} is in use by another program or HatchZip process",
-                        path.display()
-                    )
-                }
-                _ => anyhow!(e).context(format!(
-                    "opening {} for reading and writing",
-                    path.display()
-                )),
-            })?
+            check_no_symlinks(&parts)?;
+            Some(open_first_exclusive(path)?)
         } else {
-            File::open(path).with_context(|| format!("opening {}", path.display()))?
+            // Confirm readability up front without holding an OS handle open
+            // that would block a later exclusive writable open on Windows.
+            let _ = File::open(path).with_context(|| format!("opening {}", path.display()))?;
+            None
         };
         Ok(Self {
             parts: parts.into(),
-            first,
+            part_stamps: stamps.into(),
+            first: Mutex::new(first),
             whole: AtomicBool::new(false),
             reads: Arc::default(),
             sfv_checked: AtomicBool::new(false),
         })
+    }
+
+    /// Upgrades a read-only storage handle in place to an exclusive writable
+    /// lock, running the same symlink and lock checks as a fresh writable open.
+    /// Returns `Ok(false)` without holding the lock if the locked file handle's
+    /// length, modification time, or platform file identity no longer match
+    /// what was recorded when this storage was opened.
+    pub fn upgrade_writable(&self) -> Result<bool> {
+        let mut guard = self.first.lock().expect("storage lock poisoned");
+        if let Some(file) = guard.as_ref() {
+            return Ok(self.first_handle_matches(file));
+        }
+        check_no_symlinks(&self.parts)?;
+        let file = open_first_exclusive(&self.parts[0].path)?;
+        if !self.first_handle_matches(&file) {
+            drop(file);
+            return Ok(false);
+        }
+        *guard = Some(file);
+        Ok(true)
+    }
+
+    fn first_handle_matches(&self, file: &File) -> bool {
+        let Some(expected) = self.part_stamps.first().copied().flatten() else {
+            return false;
+        };
+        stamp_file(file) == Some(expected)
+    }
+
+    /// Whether every volume's path, length, modification time, and platform
+    /// file identity on disk still match what was recorded when this storage
+    /// was opened. When the first volume is already locked, its handle is
+    /// validated directly as well.
+    pub fn matches_disk(&self) -> bool {
+        let Ok(discovered) = volume_set(self.primary()) else {
+            return false;
+        };
+        if discovered.len() != self.parts.len() {
+            return false;
+        }
+        {
+            let guard = self.first.lock().expect("storage lock poisoned");
+            if let Some(file) = guard.as_ref()
+                && !self.first_handle_matches(file)
+            {
+                return false;
+            }
+        }
+        for ((part, disc_path), &opened_stamp) in self
+            .parts
+            .iter()
+            .zip(&discovered)
+            .zip(self.part_stamps.iter())
+        {
+            if &part.path != disc_path {
+                return false;
+            }
+            let Some(expected) = opened_stamp else {
+                return false;
+            };
+            if stamp_path(&part.path) != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn with_first<T>(&self, f: impl FnOnce(&File) -> io::Result<T>) -> io::Result<T> {
+        let guard = self.first.lock().expect("storage lock poisoned");
+        let file = guard.as_ref().ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "archive is opened read-only",
+            )
+        })?;
+        f(file)
     }
 
     /// Whether this storage has already been verified against an .sfv file.
@@ -241,7 +344,7 @@ impl Storage {
                 break;
             }
             if i == 0 {
-                platform::set_len_now(&self.first, len)?;
+                self.with_first(|f| platform::set_len_now(f, len))?;
             } else if p.start >= len {
                 match fs::remove_file(&p.path) {
                     Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -272,7 +375,7 @@ impl Storage {
             }
             let (offset, len) = (start - p.start, end - start);
             let punched = if i == 0 {
-                platform::punch_hole(&self.first, offset, len)
+                self.with_first(|f| platform::punch_hole(f, offset, len))
             } else {
                 OpenOptions::new()
                     .write(true)
@@ -311,7 +414,7 @@ impl Storage {
                 Ok(())
             };
             let done = if i == 0 {
-                shrink(&self.first)
+                self.with_first(shrink)
             } else {
                 match OpenOptions::new().write(true).open(&p.path) {
                     Ok(f) => shrink(&f),
@@ -368,7 +471,7 @@ impl Storage {
         };
         if i == 0 {
             // On Windows the locked handle is the only one allowed to write.
-            write(&self.first)
+            self.with_first(write)
         } else {
             write(&OpenOptions::new().write(true).open(&self.parts[i].path)?)
         }
@@ -426,6 +529,37 @@ impl Storage {
         self.reads.done.store(0, Ordering::Relaxed);
         self.reads.total.store(total, Ordering::Relaxed);
     }
+}
+
+fn check_no_symlinks(parts: &[Part]) -> Result<()> {
+    // Extracting in place shrinks and deletes the volumes. Through a
+    // link, that would happen to whatever file it points to, which need
+    // not be an archive at all.
+    for p in parts {
+        if fs::symlink_metadata(&p.path).is_ok_and(|m| m.is_symlink()) {
+            bail!(
+                "{} is a link. HatchZip changes the archive file itself, so open the file \
+                 the link points to instead. Nothing was modified",
+                p.path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
+fn open_first_exclusive(path: &Path) -> Result<File> {
+    platform::open_exclusive(path).map_err(|e| match e.kind() {
+        io::ErrorKind::WouldBlock => {
+            anyhow!(
+                "{} is in use by another program or HatchZip process",
+                path.display()
+            )
+        }
+        _ => anyhow!(e).context(format!(
+            "opening {} for reading and writing",
+            path.display()
+        )),
+    })
 }
 
 /// The path of the first volume, if `path` names any volume of a split set.
@@ -989,5 +1123,60 @@ mod tests {
         assert_eq!(reads.fraction(), None);
         drop(storage);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_storage_upgrades_in_place_and_detects_disk_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.zip");
+        fs::write(&path, b"0123456789").unwrap();
+
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        assert!(storage.matches_disk());
+        // Read-only storage does not hold an exclusive lock or OS handle.
+        assert!(storage.set_len(5).is_err());
+
+        // Another writable open succeeds while only a read-only storage exists.
+        {
+            let other = Storage::open(&path, true).unwrap();
+            // Upgrading while another writer holds the lock must fail cleanly.
+            let err = storage.upgrade_writable().unwrap_err();
+            assert!(err.to_string().contains("in use"), "{err:#}");
+            drop(other);
+        }
+
+        // Once free, upgrading acquires the lock and allows truncation.
+        assert!(storage.upgrade_writable().unwrap());
+        assert!(Storage::open(&path, true).is_err());
+        storage.set_len(4).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"0123");
+        // Length on disk no longer matches the initial open.
+        assert!(!storage.matches_disk());
+    }
+
+    #[test]
+    fn replaced_file_with_same_len_and_mtime_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("archive.zip");
+        fs::write(&path, b"0123456789").unwrap();
+        let orig_mtime = fs::metadata(&path).unwrap().modified().unwrap();
+
+        let storage = Storage::open(&path, false).unwrap();
+        assert!(storage.matches_disk());
+
+        // Replace with a distinct file that has the exact same length and
+        // preserved mtime (simulating coarse filesystem ticks or `cp -p`).
+        let replacement = dir.path().join("replacement.zip");
+        {
+            let mut f = File::create(&replacement).unwrap();
+            io::Write::write_all(&mut f, b"9876543210").unwrap();
+            f.set_modified(orig_mtime).unwrap();
+        }
+        fs::rename(&replacement, &path).unwrap();
+
+        assert!(!storage.matches_disk());
+        assert!(!storage.upgrade_writable().unwrap());
+        // A rejected upgrade must release the exclusive lock so a fresh open works.
+        assert!(Storage::open(&path, true).is_ok());
     }
 }

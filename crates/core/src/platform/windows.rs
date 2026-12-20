@@ -213,9 +213,44 @@ pub fn apply_mode(_file: &File, _mode: Option<u32>) -> io::Result<()> {
 }
 
 /// Windows symlinks need admin rights or developer mode, so the target is
-/// stored in a small text file instead, the way Git does it.
+/// stored in a small text file instead, the way Git does it. Unlink any
+/// existing non-directory entry or directory reparse point first and create
+/// with `FILE_FLAG_OPEN_REPARSE_POINT` so a pre-existing symlink or reparse
+/// point is never followed. Real directories are refused.
 pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
-    fs::write(link, target.to_string_lossy().as_bytes())
+    use std::io::Write;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    };
+
+    match fs::symlink_metadata(link) {
+        Ok(meta) => {
+            let attrs = meta.file_attributes();
+            let is_dir = attrs & FILE_ATTRIBUTE_DIRECTORY != 0;
+            let is_reparse = attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+            if is_dir && !is_reparse {
+                return Err(io::Error::new(
+                    io::ErrorKind::IsADirectory,
+                    "a folder already exists at this location",
+                ));
+            }
+            let remove = if is_dir {
+                fs::remove_dir(link)
+            } else {
+                fs::remove_file(link)
+            };
+            match remove {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut file = create_new_no_follow(link)?;
+    file.write_all(target.to_string_lossy().as_bytes())
 }
 
 #[cfg(test)]
@@ -453,6 +488,33 @@ pub fn local_time(
     )
 }
 
+/// Platform file identity (volume serial + file index on Windows).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileId {
+    volume_serial: u32,
+    file_index: u64,
+}
+
+pub fn file_id_of(file: &File) -> io::Result<FileId> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
+    };
+
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(FileId {
+        volume_serial: info.dwVolumeSerialNumber,
+        file_index: (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+    })
+}
+
+pub fn file_id(path: &Path) -> io::Result<FileId> {
+    file_id_of(&File::open(path)?)
+}
+
 /// How many names the file has on its filesystem.
 pub fn link_count(path: &Path) -> io::Result<u64> {
     use std::os::windows::io::AsRawHandle;
@@ -560,5 +622,53 @@ mod tests {
             after >= before + (16 << 20),
             "free space stayed at {before} (now {after}) until the handle closed"
         );
+    }
+
+    #[test]
+    fn create_symlink_replaces_without_following_reparse_points() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-win-symlink-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        let link = dir.join("entry");
+        super::create_symlink(&link, std::path::Path::new("target-a")).unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "target-a");
+
+        // Replacing an existing plain file writes the new target bytes.
+        super::create_symlink(&link, std::path::Path::new("target-b")).unwrap();
+        assert_eq!(fs::read_to_string(&link).unwrap(), "target-b");
+
+        // Replacing an existing file symlink must unlink it rather than
+        // overwriting the canary file it points to.
+        let canary = dir.join("canary.txt");
+        fs::write(&canary, "untouched").unwrap();
+        let sym = dir.join("sym");
+        if std::os::windows::fs::symlink_file(&canary, &sym).is_ok() {
+            super::create_symlink(&sym, std::path::Path::new("target-c")).unwrap();
+            assert_eq!(fs::read_to_string(&canary).unwrap(), "untouched");
+            assert_eq!(fs::read_to_string(&sym).unwrap(), "target-c");
+        }
+
+        // A real directory must be refused without removing it.
+        let real_dir = dir.join("real-dir");
+        fs::create_dir(&real_dir).unwrap();
+        let err = super::create_symlink(&real_dir, std::path::Path::new("target-d")).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::IsADirectory);
+        assert!(real_dir.is_dir());
+
+        // Replacing an existing directory symlink must remove the reparse point
+        // with `remove_dir` without touching the target directory's contents.
+        let target_dir = dir.join("target-dir");
+        fs::create_dir(&target_dir).unwrap();
+        let inside = target_dir.join("keep.txt");
+        fs::write(&inside, "intact").unwrap();
+        let dir_sym = dir.join("dir-sym");
+        if std::os::windows::fs::symlink_dir(&target_dir, &dir_sym).is_ok() {
+            super::create_symlink(&dir_sym, std::path::Path::new("target-e")).unwrap();
+            assert_eq!(fs::read_to_string(&inside).unwrap(), "intact");
+            assert_eq!(fs::read_to_string(&dir_sym).unwrap(), "target-e");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

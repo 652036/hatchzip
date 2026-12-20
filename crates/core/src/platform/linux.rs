@@ -6,9 +6,9 @@ use std::path::Path;
 #[cfg(test)]
 pub use super::unix::create_dir_symlink;
 pub use super::unix::{
-    allocated_bytes, apply_mode, create_new_no_follow, create_symlink, link_count, local_time,
-    name_problem, open_exclusive, open_existing_no_follow, open_folder_no_follow, path_len,
-    same_filesystem, set_len_now, sync_dir, unlock_folder,
+    FileId, allocated_bytes, apply_mode, create_new_no_follow, create_symlink, file_id, file_id_of,
+    link_count, local_time, name_problem, open_exclusive, open_existing_no_follow,
+    open_folder_no_follow, path_len, same_filesystem, set_len_now, sync_dir, unlock_folder,
 };
 
 /// `PATH_MAX` is 4096 bytes including the terminating NUL; `.hatchzip-part`
