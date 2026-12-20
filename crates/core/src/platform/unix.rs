@@ -185,6 +185,11 @@ pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
 }
 
 #[cfg(test)]
+pub fn create_dir_symlink(link: &Path, target: &Path) -> io::Result<()> {
+    std::os::unix::fs::symlink(target, link)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 

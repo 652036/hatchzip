@@ -30,6 +30,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use lzma_rust2::Lzma2Reader;
 use lzma_rust2::filter::{bcj::BcjReader, delta::DeltaReader};
 
+use super::parallel::{self, Prefetch};
 use super::storage::Storage;
 use super::targz::{self, CodecKind, Event, Feed, Profile, StreamPoint, TarAt, TarStream};
 use super::xz::{Block, Check, Filter, Xz};
@@ -207,7 +208,13 @@ impl Solid {
 
     /// Walks the whole of what `from` leaves, or the whole archive.
     pub fn walk(&self, from: Option<&Resume>) -> Result<Walker> {
-        Walker::new(self, from)
+        self.walk_with_threads(from, 1)
+    }
+
+    /// Walks the archive using up to `threads` worker threads to decode
+    /// independent xz blocks ahead of the tar parser.
+    pub fn walk_with_threads(&self, from: Option<&Resume>, threads: usize) -> Result<Walker> {
+        Walker::new_with_threads(self, from, threads, parallel::DEFAULT_MAX_BLOCK_BYTES)
     }
 }
 
@@ -283,12 +290,19 @@ struct TarXz {
 }
 
 impl Format for TarXz {
-    fn worker(&self, _threads: u32) -> Result<Box<dyn Worker + '_>> {
-        Ok(Box::new(TarXzWorker { solid: &self.solid }))
+    fn worker(&self, threads: u32) -> Result<Box<dyn Worker + '_>> {
+        Ok(Box::new(TarXzWorker {
+            solid: &self.solid,
+            threads: threads.max(1) as usize,
+        }))
     }
 
     fn solid(&self) -> Option<&dyn SolidStream> {
         Some(&self.solid)
+    }
+
+    fn verified_on_open(&self) -> bool {
+        true
     }
 
     fn refuses_in_place(&self) -> Option<String> {
@@ -320,6 +334,14 @@ impl SolidStream for Solid {
 
     fn walk(&self, from: Option<&Resume>) -> Result<Box<dyn SolidWalker>> {
         Ok(Box::new(self.walk(from)?))
+    }
+
+    fn walk_with_threads(
+        &self,
+        from: Option<&Resume>,
+        threads: usize,
+    ) -> Result<Box<dyn SolidWalker>> {
+        Ok(Box::new(self.walk_with_threads(from, threads)?))
     }
 }
 
@@ -422,6 +444,101 @@ fn bcjer(arch: u64, inner: Box<dyn Read>, start: usize) -> Result<BcjReader<Box<
     })
 }
 
+enum DecodedXz {
+    Buffered(Vec<u8>),
+    StreamSerial,
+}
+
+impl DecodedXz {
+    fn byte_len(&self) -> usize {
+        match self {
+            DecodedXz::Buffered(v) => v.len(),
+            DecodedXz::StreamSerial => 0,
+        }
+    }
+}
+
+fn verify_xz_check(
+    storage: &Storage,
+    check: Check,
+    b: &Block,
+    block_idx: usize,
+    running: Running,
+) -> Result<()> {
+    let computed = running.finish();
+    match check {
+        Check::None => {}
+        Check::Crc32 | Check::Crc64 => {
+            let stored = {
+                let mut r = storage.reader(None);
+                r.seek(SeekFrom::Start(b.check_off)).with_context(|| {
+                    format!("reading the check of the archive's block {}", block_idx + 1)
+                })?;
+                let mut out = vec![0u8; check.size() as usize];
+                r.read_exact(&mut out).with_context(|| {
+                    format!("reading the check of the archive's block {}", block_idx + 1)
+                })?;
+                out
+            };
+            if stored != computed {
+                let name = if check == Check::Crc32 {
+                    "CRC-32"
+                } else {
+                    "CRC-64"
+                };
+                bail!(
+                    "the archive's block {} fails its {name} check; it is damaged",
+                    block_idx + 1
+                );
+            }
+        }
+        Check::Sha256 | Check::Other { .. } => bail!(
+            "the archive's blocks are checked with a kind HatchZip does not verify, \
+             which is not supported"
+        ),
+    }
+    Ok(())
+}
+
+fn decode_xz_block(
+    storage: &Arc<Storage>,
+    check: Check,
+    b: &Block,
+    block_idx: usize,
+    max_block_bytes: usize,
+) -> Result<DecodedXz> {
+    anyhow::ensure!(
+        b.validated,
+        "the journal's resume point names a block this archive no longer holds \
+         whole, and will not be modified"
+    );
+    if b.uncomp_len > max_block_bytes as u64 {
+        return Ok(DecodedXz::StreamSerial);
+    }
+    let mut stage = Stage::build(b, storage)?;
+    let target = b.uncomp_len as usize;
+    let mut out = vec![0u8; target];
+    let mut filled = 0;
+    while filled < target {
+        let n = stage
+            .read(&mut out[filled..])
+            .with_context(|| format!("decoding the archive's block {}", block_idx + 1))?;
+        if n == 0 {
+            bail!(
+                "the archive's block {} decodes {} bytes short of what its container says; \
+                 it is damaged",
+                block_idx + 1,
+                target - filled
+            );
+        }
+        filled += n;
+    }
+    let mut running = Running::new(check);
+    running.update(&out);
+    verify_xz_check(storage, check, b, block_idx, running)?;
+    Ok(DecodedXz::Buffered(out))
+}
+
 /// The xz side of a walk: it decodes the stream one block at a time into
 /// the tar parser, and verifies each block's check where the container
 /// says it lies.
@@ -438,12 +555,43 @@ struct XzFeed {
     left: u64,
     /// The block's check, as its bytes come out of the chain.
     running: Running,
+    /// Optional bounded parallel prefetch pipeline for multi-block streams.
+    prefetch: Option<Prefetch<DecodedXz>>,
+    /// Decoded bytes for the current prefetched block.
+    buf: Vec<u8>,
+    buf_pos: usize,
+    buf_active: bool,
     /// Every block of the stream has been decoded.
     ended: bool,
 }
 
 impl XzFeed {
-    fn new(storage: Arc<Storage>, check: Check, blocks: Vec<Block>, block: usize) -> Self {
+    fn new(
+        storage: Arc<Storage>,
+        check: Check,
+        blocks: Vec<Block>,
+        block: usize,
+        threads: usize,
+        max_block_bytes: usize,
+    ) -> Self {
+        let remaining = blocks.len().saturating_sub(block);
+        let prefetch = if threads > 1 && remaining > 1 {
+            let p_storage = Arc::clone(&storage);
+            let p_blocks = Arc::new(blocks.clone());
+            Some(Prefetch::spawn(
+                remaining,
+                threads,
+                parallel::DEFAULT_BYTE_BUDGET,
+                || (),
+                move |rel, _| {
+                    let idx = block + rel;
+                    decode_xz_block(&p_storage, check, &p_blocks[idx], idx, max_block_bytes)
+                },
+                DecodedXz::byte_len,
+            ))
+        } else {
+            None
+        };
         Self {
             blocks,
             check,
@@ -452,6 +600,10 @@ impl XzFeed {
             block,
             left: 0,
             running: Running::None,
+            prefetch,
+            buf: Vec::new(),
+            buf_pos: 0,
+            buf_active: false,
             ended: false,
         }
     }
@@ -460,99 +612,124 @@ impl XzFeed {
     /// it means the whole block decoded. Its check is how a corrupt decode
     /// gets caught, before anything can be worth the bytes it claims.
     fn finish_block(&mut self) -> Result<()> {
-        let computed = std::mem::replace(&mut self.running, Running::None).finish();
-        match self.check {
-            // Nothing to compare. The format refuses in-place extraction of
-            // an unchecked stream, so only a kept run gets here.
-            Check::None => {}
-            Check::Crc32 | Check::Crc64 => {
-                let b = &self.blocks[self.block];
-                let stored = {
-                    let mut r = self.storage.reader(None);
-                    r.seek(SeekFrom::Start(b.check_off)).with_context(|| {
-                        format!(
-                            "reading the check of the archive's block {}",
-                            self.block + 1
-                        )
-                    })?;
-                    let mut out = vec![0u8; self.check.size() as usize];
-                    r.read_exact(&mut out).with_context(|| {
-                        format!(
-                            "reading the check of the archive's block {}",
-                            self.block + 1
-                        )
-                    })?;
-                    out
-                };
-                if stored != computed {
-                    let name = if self.check == Check::Crc32 {
-                        "CRC-32"
-                    } else {
-                        "CRC-64"
-                    };
-                    bail!(
-                        "the archive's block {} fails its {name} check; it is damaged",
-                        self.block + 1
-                    );
-                }
-            }
-            // The policy refuses these before a byte is decoded; reaching
-            // one means the container changed under the run.
-            Check::Sha256 | Check::Other { .. } => bail!(
-                "the archive's blocks are checked with a kind HatchZip does not verify, \
-                 which is not supported"
-            ),
-        }
+        let running = std::mem::replace(&mut self.running, Running::None);
+        let b = &self.blocks[self.block];
+        verify_xz_check(&self.storage, self.check, b, self.block, running)?;
         self.stage = None;
         self.block += 1;
         self.ended = self.block == self.blocks.len();
         Ok(())
     }
+
+    fn start_serial_block(&mut self) -> Result<bool> {
+        let Some(b) = self.blocks.get(self.block) else {
+            self.ended = true;
+            return Ok(false);
+        };
+        anyhow::ensure!(
+            b.validated,
+            "the journal's resume point names a block this archive no longer holds \
+             whole, and will not be modified"
+        );
+        self.stage = Some(Stage::build(b, &self.storage)?);
+        self.left = b.uncomp_len;
+        self.running = Running::new(self.check);
+        Ok(true)
+    }
 }
 
 impl Feed for XzFeed {
     fn fill(&mut self, buf: &mut [u8]) -> Result<usize> {
-        if self.stage.is_none() {
-            let Some(b) = self.blocks.get(self.block) else {
-                self.ended = true;
+        if buf.is_empty() || self.ended {
+            return Ok(0);
+        }
+        loop {
+            if self.stage.is_some() {
+                let want = self.left.min(buf.len() as u64) as usize;
+                if want == 0 {
+                    self.finish_block()?;
+                    if self.ended {
+                        return Ok(0);
+                    }
+                    continue;
+                }
+                let n = self
+                    .stage
+                    .as_mut()
+                    .expect("the block's chain was just built")
+                    .read(&mut buf[..want])
+                    .with_context(|| format!("decoding the archive's block {}", self.block + 1))?;
+                if n == 0 {
+                    bail!(
+                        "the archive's block {} decodes {} bytes short of what its container says; \
+                         it is damaged",
+                        self.block + 1,
+                        self.left
+                    );
+                }
+                self.left -= n as u64;
+                self.running.update(&buf[..n]);
+                if self.left == 0 {
+                    self.finish_block()?;
+                }
+                return Ok(n);
+            }
+
+            if self.buf_active {
+                let avail = self.buf.len() - self.buf_pos;
+                let n = buf.len().min(avail);
+                buf[..n].copy_from_slice(&self.buf[self.buf_pos..self.buf_pos + n]);
+                self.buf_pos += n;
+                if self.buf_pos == self.buf.len() {
+                    self.buf.clear();
+                    self.buf_pos = 0;
+                    self.buf_active = false;
+                    self.block += 1;
+                    self.ended = self.block == self.blocks.len();
+                }
+                return Ok(n);
+            }
+
+            if let Some(prefetch) = self.prefetch.as_mut() {
+                match prefetch.recv(DecodedXz::byte_len) {
+                    None => {
+                        self.ended = true;
+                        return Ok(0);
+                    }
+                    Some(Err(e)) => return Err(e),
+                    Some(Ok(DecodedXz::Buffered(data))) => {
+                        if data.is_empty() {
+                            self.block += 1;
+                            self.ended = self.block == self.blocks.len();
+                            if self.ended {
+                                return Ok(0);
+                            }
+                            continue;
+                        }
+                        self.buf = data;
+                        self.buf_pos = 0;
+                        self.buf_active = true;
+                        continue;
+                    }
+                    Some(Ok(DecodedXz::StreamSerial)) => {
+                        if !self.start_serial_block()? {
+                            return Ok(0);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            if !self.start_serial_block()? {
                 return Ok(0);
-            };
-            anyhow::ensure!(
-                b.validated,
-                "the journal's resume point names a block this archive no longer holds \
-                 whole, and will not be modified"
-            );
-            self.stage = Some(Stage::build(b, &self.storage)?);
-            self.left = b.uncomp_len;
-            self.running = Running::new(self.check);
+            }
         }
-        let want = self.left.min(buf.len() as u64) as usize;
-        let n = self
-            .stage
-            .as_mut()
-            .expect("the block's chain was just built")
-            .read(&mut buf[..want])
-            .with_context(|| format!("decoding the archive's block {}", self.block + 1))?;
-        if n == 0 {
-            bail!(
-                "the archive's block {} decodes {} bytes short of what its container says; \
-                 it is damaged",
-                self.block + 1,
-                self.left
-            );
-        }
-        self.left -= n as u64;
-        self.running.update(&buf[..n]);
-        if self.left == 0 {
-            self.finish_block()?;
-        }
-        Ok(n)
     }
 
     fn restartable(&self) -> bool {
         // A block's end is the only place the stream restarts from, and it
         // was just verified: the next block's header is intact.
-        self.stage.is_none() && !self.ended
+        self.stage.is_none() && !self.buf_active && !self.ended
     }
 
     fn point(&self, tar_pos: u64, at: TarAt, written: u64) -> Result<Resume> {
@@ -598,7 +775,12 @@ pub struct Walker {
 }
 
 impl Walker {
-    fn new(solid: &Solid, from: Option<&Resume>) -> Result<Self> {
+    fn new_with_threads(
+        solid: &Solid,
+        from: Option<&Resume>,
+        threads: usize,
+        max_block_bytes: usize,
+    ) -> Result<Self> {
         let stream = solid
             .xz
             .streams
@@ -610,6 +792,8 @@ impl Walker {
                 stream.check,
                 stream.blocks.clone(),
                 0,
+                threads,
+                max_block_bytes,
             ),
             Some(r) => {
                 let s = r.stream.as_ref().ok_or_else(|| {
@@ -653,6 +837,8 @@ impl Walker {
                     stream.check,
                     stream.blocks.clone(),
                     block,
+                    threads,
+                    max_block_bytes,
                 )
             }
         };
@@ -692,11 +878,14 @@ impl SolidWalker for Walker {
 /// extraction itself goes through the engine's streaming path instead.
 struct TarXzWorker<'a> {
     solid: &'a Solid,
+    threads: usize,
 }
 
 impl Worker for TarXzWorker<'_> {
     fn extract(&mut self, _unit: &Unit, sink: &mut dyn Sink) -> Result<()> {
-        let mut w = self.solid.walk(self.solid.from.as_ref())?;
+        let mut w = self
+            .solid
+            .walk_with_threads(self.solid.from.as_ref(), self.threads)?;
         loop {
             match w.next(BUF)? {
                 Event::Entry { item, done, .. } if item.kind == Kind::File => {
@@ -868,5 +1057,82 @@ mod tests {
         let out = decode("uneven");
         assert_eq!(out.len(), 29_491_200);
         assert!(out.iter().enumerate().all(|(i, b)| *b == (i % 256) as u8));
+    }
+
+    #[test]
+    fn parallel_xz_feed_matches_serial_and_handles_oversized_fallback() {
+        let bytes = fixture("multi");
+        let xz = Xz::parse(&mut Cursor::new(&bytes), bytes.len() as u64).unwrap();
+        let stream = &xz.streams[0];
+        assert!(stream.blocks.len() > 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.tar.xz");
+        std::fs::write(&path, bytes).unwrap();
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+
+        let read_feed = |threads: usize, max_block_bytes: usize| -> Vec<u8> {
+            let mut feed = XzFeed::new(
+                Arc::clone(&storage),
+                stream.check,
+                stream.blocks.clone(),
+                0,
+                threads,
+                max_block_bytes,
+            );
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; 1024];
+            loop {
+                let n = Feed::fill(&mut feed, &mut buf).unwrap();
+                if n == 0 {
+                    break;
+                }
+                out.extend_from_slice(&buf[..n]);
+            }
+            out
+        };
+
+        let serial = read_feed(1, crate::archive::parallel::DEFAULT_MAX_BLOCK_BYTES);
+        let parallel = read_feed(4, crate::archive::parallel::DEFAULT_MAX_BLOCK_BYTES);
+        // Tiny max_block_bytes forces DecodedXz::StreamSerial fallback for every block.
+        let fallback = read_feed(4, 16);
+        assert_eq!(serial, parallel);
+        assert_eq!(serial, fallback);
+    }
+
+    #[test]
+    fn parallel_xz_feed_reports_corrupt_block() {
+        let mut bytes = fixture("multi").to_vec();
+        let xz = Xz::parse(&mut Cursor::new(&bytes), bytes.len() as u64).unwrap();
+        let stream = &xz.streams[0];
+        let last = stream.blocks.last().unwrap();
+        // Flip a bit in the last block's checksum so parallel prefetch hits an error.
+        bytes[last.check_off as usize] ^= 0xff;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("corrupt.tar.xz");
+        std::fs::write(&path, &bytes).unwrap();
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+        let mut feed = XzFeed::new(
+            storage,
+            stream.check,
+            stream.blocks.clone(),
+            0,
+            4,
+            crate::archive::parallel::DEFAULT_MAX_BLOCK_BYTES,
+        );
+        let mut buf = vec![0u8; 4096];
+        let mut err = None;
+        loop {
+            match Feed::fill(&mut feed, &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(e) => {
+                    err = Some(e);
+                    break;
+                }
+            }
+        }
+        let err = err.expect("corrupt block should fail");
+        assert!(format!("{err:#}").contains("fails its"), "{err:#}");
     }
 }

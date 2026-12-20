@@ -2,6 +2,7 @@
 //! units, byte ranges that can be truncated away once every file in them is
 //! safely on disk, and a way to decode one unit.
 
+mod parallel;
 #[cfg(feature = "rar")]
 mod rar;
 pub mod resumable;
@@ -40,6 +41,16 @@ pub trait SolidStream: Send + Sync {
     /// on nothing but the archive, so the box outlives the cloneable
     /// handle it came from.
     fn walk(&self, from: Option<&Resume>) -> Result<Box<dyn SolidWalker>>;
+    /// Walks the archive using up to `threads` worker threads for formats
+    /// whose blocks or frames decode independently.
+    fn walk_with_threads(
+        &self,
+        from: Option<&Resume>,
+        threads: usize,
+    ) -> Result<Box<dyn SolidWalker>> {
+        let _ = threads;
+        self.walk(from)
+    }
 }
 
 /// The walk a [`SolidStream`] produces: the tar's events and, at the
@@ -221,6 +232,12 @@ pub trait Format: Send + Sync {
         PasswordCheck::Sample
     }
 
+    /// Whether opening the archive already verified every stream's checksums
+    /// and framing to the end, so [`Job::verify`] does not need a second pass.
+    fn verified_on_open(&self) -> bool {
+        false
+    }
+
     /// Proves the password from the headers alone; only called when
     /// [`password_check`](Self::password_check) says it can.
     fn prove_password(&self) -> Result<()> {
@@ -252,8 +269,27 @@ pub trait Worker {
     fn extract(&mut self, unit: &Unit, sink: &mut dyn Sink) -> Result<()>;
 }
 
+/// Callback invoked for each decoded chunk in [`Sink::item_push`].
+pub type PushChunk<'a> = dyn FnMut(&[u8]) -> Result<()> + 'a;
+
 pub trait Sink {
     fn item(&mut self, item: &Item, data: &mut dyn Read) -> Result<()>;
+
+    /// Push-based alternative for callback-driven decoders (such as UnRAR).
+    /// `drive` invokes its argument for each decoded chunk in order; returning
+    /// `Err` stops decoding and propagates the error.
+    fn item_push(
+        &mut self,
+        item: &Item,
+        drive: &mut dyn FnMut(&mut PushChunk<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let mut buf = Vec::new();
+        drive(&mut |chunk| {
+            buf.extend_from_slice(chunk);
+            Ok(())
+        })?;
+        self.item(item, &mut std::io::Cursor::new(buf))
+    }
 }
 
 pub struct Opened {
@@ -409,7 +445,7 @@ fn scan_with_limits(
 ) -> Result<(Vec<Item>, Profile)> {
     let from_byte = from.map_or(0, |r| r.bit / 8);
     let max_bytes = limits.byte_limit(compressed_len);
-    let mut w = solid.walk(from)?;
+    let mut w = solid.walk_with_threads(from, parallel::default_threads())?;
     let mut items = Vec::new();
     let mut p = Profile::default();
     let (mut out, mut last, mut size, mut scanned) = (0u64, 0u64, 0u64, 0u64);

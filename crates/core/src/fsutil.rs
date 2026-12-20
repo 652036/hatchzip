@@ -34,6 +34,9 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
 /// matching: a pair that only some filesystems fold still matches, so it is
 /// refused wherever names aren't known to be kept apart.
 pub fn fold_name(name: &str) -> String {
+    if name.is_ascii() {
+        return name.to_ascii_lowercase();
+    }
     use unicode_normalization::UnicodeNormalization;
     let folded: String = name
         .nfd()
@@ -274,6 +277,8 @@ mod tests {
         assert!(same("caf\u{e9}", "CAFE\u{301}"));
         assert!(!same("a", "b"));
         assert!(!same("\u{65e5}", "\u{4e2d}"));
+        assert_eq!(fold_name("SRC/Main_01.RS"), "src/main_01.rs");
+        assert_eq!(fold_name("K.txt"), fold_name("\u{212a}.txt"));
     }
 
     /// Only that the conversion works on this system at all: whatever the
