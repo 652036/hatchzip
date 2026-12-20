@@ -124,6 +124,8 @@ pub struct Job {
     case_clashes: Box<CaseClashes>,
     /// The entries chosen, when only some are extracted.
     only: Option<Only>,
+    /// True for a fresh open, false for a resumed job.
+    fresh: bool,
 }
 
 /// The entries an extraction is limited to. `units` then holds only units
@@ -402,6 +404,7 @@ impl Job {
         let point = journal.resume.as_ref();
         let opened = archive::open(&storage, Some((&journal.format, tail, point)), password)?;
         let mut job = Self::build(storage, opened, journal.committed_len)?;
+        job.fresh = false;
         if let Some(only) = &journal.only {
             // The selection never streams, so it never leaves a point.
             if journal.resume.is_some() {
@@ -502,7 +505,13 @@ impl Job {
             started: false,
             case_clashes: Box::default(),
             only: None,
+            fresh: true,
         })
+    }
+
+    /// Whether this job came from a fresh open rather than resuming a journal.
+    pub fn is_fresh(&self) -> bool {
+        self.fresh
     }
 
     /// Limits a fresh job to the entries at `given` and everything inside
