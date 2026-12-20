@@ -237,10 +237,13 @@ pub fn open(storage: &Arc<Storage>, from: Option<&Resume>) -> Result<Opened> {
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    storage.expect_reads(storage.original_len() - from.map_or(0, |r| r.bit / 8));
+    let remaining = storage
+        .original_len()
+        .saturating_sub(from.map_or(0, |r| r.bit / 8));
+    storage.expect_reads(remaining);
     let read = (|| -> Result<(Solid, Vec<Item>, Profile)> {
         let solid = Solid::new(storage.clone(), from)?;
-        let (items, profile) = super::scan(&solid, from)?;
+        let (items, profile) = super::scan(&solid, from, remaining)?;
         Ok((solid, items, profile))
     })();
     // Unsupported is not damage: the archive is valid, this build just does

@@ -907,9 +907,12 @@ pub fn plan(
     job.check_case(out)?;
     check_destination(out, resuming)?;
     let reclaims = fsutil::same_filesystem(job.storage.primary(), out);
-    let stale: u64 =
-        job.uncommitted(out).iter().map(|(_, n)| n).sum::<u64>() + job.past_resume_point(out);
-    let free = fsutil::available_space(out)? + stale;
+    let stale: u64 = job
+        .uncommitted(out)
+        .iter()
+        .fold(0u64, |sum, (_, n)| sum.saturating_add(*n))
+        .saturating_add(job.past_resume_point(out));
+    let free = fsutil::available_space(out)?.saturating_add(stale);
     // Keeping the archive frees nothing, as if the output were on another
     // disk: the replay counts every file and gives nothing back.
     let (normal_needs, normal_end) = job.space_needed(!resuming, false);
@@ -1203,7 +1206,7 @@ mod tests {
             .units
             .iter()
             .flat_map(|u| &u.items)
-            .map(|i| i.size.next_multiple_of(4096))
+            .map(|i| i.size.checked_next_multiple_of(4096).unwrap_or(u64::MAX))
             .sum();
         let tail = job.storage.original_len() - job.tail_start;
 
