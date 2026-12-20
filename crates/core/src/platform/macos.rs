@@ -3,6 +3,8 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::path::Path;
 
+#[cfg(test)]
+pub use super::unix::create_dir_symlink;
 pub use super::unix::{
     FileId, allocated_bytes, apply_mode, create_new_no_follow, create_symlink, file_id, file_id_of,
     link_count, local_time, name_problem, open_exclusive, open_existing_no_follow,

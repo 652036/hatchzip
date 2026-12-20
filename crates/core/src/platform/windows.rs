@@ -253,6 +253,11 @@ pub fn create_symlink(link: &Path, target: &Path) -> io::Result<()> {
     file.write_all(target.to_string_lossy().as_bytes())
 }
 
+#[cfg(test)]
+pub fn create_dir_symlink(link: &Path, target: &Path) -> io::Result<()> {
+    std::os::windows::fs::symlink_dir(target, link)
+}
+
 const ERROR_INVALID_FUNCTION: i32 = 1;
 const ERROR_NOT_SUPPORTED: i32 = 50;
 

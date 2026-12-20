@@ -119,39 +119,70 @@ pub fn apply(folders: &[Folder], out: &Path) -> Result<()> {
     // again shallowest first, each parent before what is inside it.
     let mut order: Vec<&Folder> = folders.iter().collect();
     order.sort_by_key(|f| f.path.components().count());
+    let mut cache: HashMap<PathBuf, PathState> = HashMap::new();
     for f in &order {
-        unlock_one(f, out).map_err(|e| failed(f, e))?;
+        unlock_one(f, out, &mut cache).map_err(|e| failed(f, e))?;
     }
     order.reverse();
     for f in order {
-        apply_one(f, out).map_err(|e| failed(f, e))?;
+        apply_one(f, out, &mut cache).map_err(|e| failed(f, e))?;
     }
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum PathState {
+    Ok,
+    Missing,
+    Symlink,
+}
+
 /// The folder's path in `out`, or `None` if it is gone. Never follows a
 /// link, the folder's own name included.
-fn reach(f: &Folder, out: &Path) -> Result<Option<PathBuf>> {
-    for p in f.path.ancestors().filter(|p| !p.as_os_str().is_empty()) {
-        match fs::symlink_metadata(out.join(p)) {
-            Ok(m) if m.is_symlink() => bail!("{} is a link", out.join(p).display()),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
+fn reach(
+    f: &Folder,
+    out: &Path,
+    cache: &mut HashMap<PathBuf, PathState>,
+) -> Result<Option<PathBuf>> {
+    // Check shallowest ancestor first so a symlink ancestor is refused even
+    // when a deeper component does not resolve through it.
+    let mut ancestors: Vec<&Path> = f
+        .path
+        .ancestors()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    ancestors.reverse();
+    for p in ancestors {
+        let state = if let Some(&s) = cache.get(p) {
+            s
+        } else {
+            let s = match fs::symlink_metadata(out.join(p)) {
+                Ok(m) if m.is_symlink() => PathState::Symlink,
+                Ok(_) => PathState::Ok,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => PathState::Missing,
+                Err(e) => return Err(e.into()),
+            };
+            cache.insert(p.to_path_buf(), s);
+            s
+        };
+        match state {
+            PathState::Symlink => bail!("{} is a link", out.join(p).display()),
+            PathState::Missing => return Ok(None),
+            PathState::Ok => {}
         }
     }
     Ok(Some(out.join(&f.path)))
 }
 
-fn unlock_one(f: &Folder, out: &Path) -> Result<()> {
-    if let Some(path) = reach(f, out)? {
+fn unlock_one(f: &Folder, out: &Path, cache: &mut HashMap<PathBuf, PathState>) -> Result<()> {
+    if let Some(path) = reach(f, out, cache)? {
         platform::unlock_folder(&path)?;
     }
     Ok(())
 }
 
-fn apply_one(f: &Folder, out: &Path) -> Result<()> {
-    let Some(path) = reach(f, out)? else {
+fn apply_one(f: &Folder, out: &Path, cache: &mut HashMap<PathBuf, PathState>) -> Result<()> {
+    let Some(path) = reach(f, out, cache)? else {
         return Ok(());
     };
     let dir = platform::open_folder_no_follow(&path)?;
@@ -197,6 +228,61 @@ mod tests {
             UNIX_EPOCH,
         ] {
             assert_eq!(from_epoch(to_epoch(t)), Some(t));
+        }
+    }
+
+    #[test]
+    fn apply_caches_ancestors_and_refuses_symlink_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path();
+        fs::create_dir_all(out.join("shared/a/b")).unwrap();
+        fs::create_dir_all(out.join("shared/a/c")).unwrap();
+        let t = to_epoch(UNIX_EPOCH + Duration::from_secs(1_600_000_000));
+        let folders = vec![
+            Folder {
+                path: PathBuf::from("shared"),
+                mode: None,
+                mtime: Some(t),
+            },
+            Folder {
+                path: PathBuf::from("shared/a"),
+                mode: None,
+                mtime: Some(t),
+            },
+            Folder {
+                path: PathBuf::from("shared/a/b"),
+                mode: None,
+                mtime: Some(t),
+            },
+            Folder {
+                path: PathBuf::from("shared/a/c"),
+                mode: None,
+                mtime: Some(t),
+            },
+            Folder {
+                path: PathBuf::from("shared/missing"),
+                mode: None,
+                mtime: Some(t),
+            },
+        ];
+        apply(&folders, out).unwrap();
+
+        let target = dir.path().join("elsewhere");
+        fs::create_dir_all(target.join("sub")).unwrap();
+        let link = out.join("via");
+        if platform::create_dir_symlink(&link, &target).is_ok() {
+            for rel in ["via/sub", "via/missing"] {
+                let err = apply(
+                    &[Folder {
+                        path: PathBuf::from(rel),
+                        mode: None,
+                        mtime: Some(t),
+                    }],
+                    out,
+                )
+                .unwrap_err();
+                assert!(format!("{err:#}").contains("is a link"), "{rel}: {err:#}");
+            }
         }
     }
 }
