@@ -531,9 +531,13 @@ impl Journal {
         journal.check_bound(paths)?;
         let tail =
             fs::read(&paths.tail).with_context(|| format!("reading {}", paths.tail.display()))?;
-        let len: u64 = journal.parts.iter().map(|(_, l)| l).sum();
+        let len: u64 = journal
+            .parts
+            .iter()
+            .try_fold(0u64, |sum, (_, l)| sum.checked_add(*l))
+            .ok_or_else(|| anyhow!("{} is damaged", paths.journal.display()))?;
         if crc32fast::hash(&tail) != journal.tail_crc
-            || journal.tail_start + tail.len() as u64 != len
+            || journal.tail_start.checked_add(tail.len() as u64) != Some(len)
         {
             bail!("{} does not match its journal", paths.tail.display());
         }
@@ -596,7 +600,16 @@ impl Journal {
             }
         }
         // Restore only ever saves bytes it overwrites inside the archive.
-        let len: u64 = self.parts.iter().map(|(_, l)| l).sum();
+        let len: u64 = self
+            .parts
+            .iter()
+            .try_fold(0u64, |sum, (_, l)| sum.checked_add(*l))
+            .ok_or_else(|| {
+                anyhow!(
+                    "{} is damaged: its recorded part sizes overflow. Nothing was modified",
+                    paths.journal.display()
+                )
+            })?;
         let within = |(at, bytes): &(u64, Vec<u8>)| {
             at.checked_add(bytes.len() as u64)
                 .is_some_and(|end| end <= len)
@@ -610,6 +623,18 @@ impl Journal {
                 "{} is damaged: it records bytes outside the archive. Nothing was modified",
                 paths.journal.display()
             );
+        }
+        if let Some(r) = &self.resume {
+            let past_end = len
+                .checked_mul(8)
+                .map_or(r.bit / 8 > len, |bits| r.bit > bits);
+            if past_end {
+                bail!(
+                    "{} is damaged: it records a resume point outside the archive. Nothing was \
+                     modified",
+                    paths.journal.display()
+                );
+            }
         }
         let inside = |p: &Path| {
             p.components().next().is_some()
@@ -900,6 +925,29 @@ mod tests {
         assert!(format!("{err:#}").contains("newer HatchZip"), "{err:#}");
         let err = Journal::load(&write(&dir, 1)).err().unwrap();
         assert!(format!("{err:#}").contains("older HatchZip"), "{err:#}");
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn resume_bit_past_archive_end_is_refused() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-journal-bit-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+
+        // `write_with` creates a 10-byte archive (80 bits).
+        let at_end = r#","resume":{"unit":0,"written":0,"bit":80,"crc":0}"#;
+        assert!(Journal::load(&write_with(&dir, 3, at_end)).is_ok());
+
+        for bad in [
+            r#","resume":{"unit":0,"written":0,"bit":81,"crc":0}"#,
+            r#","resume":{"unit":0,"written":0,"bit":1000000,"crc":0}"#,
+        ] {
+            let err = Journal::load(&write_with(&dir, 3, bad)).err().unwrap();
+            assert!(
+                format!("{err:#}").contains("resume point outside the archive"),
+                "{bad}: {err:#}"
+            );
+        }
 
         fs::remove_dir_all(&dir).unwrap();
     }
