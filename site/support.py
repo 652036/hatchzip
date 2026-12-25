@@ -118,13 +118,16 @@ def render(method, lang, qr_root):
     e = html.escape
 
     url, upi, qr = (value(method, k) for k in VALUES)
+    # A Latin-only method name on a non-English page needs lang="en"
+    # (WCAG 2.2 SC 3.1.2), or site/check-lang.py reports it.
+    name_lang = ' lang="en"' if lang != "en" and not any('\u4e00' <= c <= '\u9fff' for c in name) else ""
     out = [f'<li class="pay" id="pay-{e(mid)}">']
     if url:
         if not url.startswith("https://"):
             fail(f"{mid!r}: url must start with https://")
-        out.append(f'<a class="pay-name" href="{e(url)}" {track}>{e(name)}</a>')
+        out.append(f'<a class="pay-name" href="{e(url)}" {track}{name_lang}>{e(name)}</a>')
     else:
-        out.append(f'<span class="pay-name">{e(name)}</span>')
+        out.append(f'<span class="pay-name"{name_lang}>{e(name)}</span>')
     out.append(f"<span>{e(note)}</span>")
     if upi:
         link = "upi://pay?" + urllib.parse.urlencode(

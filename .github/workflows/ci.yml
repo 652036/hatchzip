@@ -405,7 +405,8 @@ jobs:
       - run: cargo +nightly check --manifest-path fuzz/Cargo.toml --bins --features rar
 
   # The sponsor pages must list what site/support.json says, the same check
-  # pages.yml runs before a deploy. Python only, a few seconds.
+  # pages.yml runs before a deploy, and the localized pages must mark their
+  # embedded English with lang attributes. Python only, a few seconds.
   site:
     name: site check
     needs: changes
@@ -417,6 +418,7 @@ jobs:
         with:
           persist-credentials: false
       - run: python3 site/support.py --check
+      - run: python3 site/check-lang.py
 
   # The update helper, a workspace of its own with its own Cargo.lock and
   # deny.toml (updater/README.md): fmt, clippy and the tests on each system

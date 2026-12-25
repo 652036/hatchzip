@@ -73,19 +73,19 @@
 <h1>Mac 磁盘已满，ZIP 无法解压：原因与解决方法</h1>
 </header>
 <main id="main" tabindex="-1">
-<p class="answer">在 Mac 上解压 ZIP 时提示“No space left on device”，说明磁盘在解压到一半时空间用完了。在访达（Finder）中双击 ZIP 会打开归档实用工具，它把文件解压到 ZIP 旁边，并把 ZIP 留在原处，所以磁盘必须同时容纳 ZIP 和所有解压出的文件。要仍然完成解压，先删除解压到一半的文件夹，然后解压到另一块磁盘、释放空间，或者就地解压，这样只需为解压出的文件留出空间。</p>
+<p class="answer">在 Mac 上解压 ZIP 时提示<span lang="en">“No space left on device”</span>，说明磁盘在解压到一半时空间用完了。在访达（Finder）中双击 ZIP 会打开归档实用工具，它把文件解压到 ZIP 旁边，并把 ZIP 留在原处，所以磁盘必须同时容纳 ZIP 和所有解压出的文件。要仍然完成解压，先删除解压到一半的文件夹，然后解压到另一块磁盘、释放空间，或者就地解压，这样只需为解压出的文件留出空间。</p>
 <p class="note">作者：<a href="https://xevrion.dev">Yash Bavadiya</a>，<a href="https://github.com/xevrion/hatchzip">HatchZip</a> 开发者。更新于 <time class="nw" datetime="2026-12-12">2026-12-12</time>。</p>
 
 <section aria-labelledby="ditto">
 <h2 id="ditto">解压时磁盘写满会发生什么？</h2>
 <p>这次测试使用 <code>ditto</code>，它是 macOS 自带的、做同样工作的命令行工具，这样可以展示确切的提示信息和留下的文件。下面是在 macOS 27.0 上，把一个包含 6 个文件、大小为 30.0 MB 的 ZIP 解压到只剩 21.7 MB 可用空间的磁盘时，它的输出：</p>
-<pre><code>$ ditto -x -k photos.zip .
+<pre lang="en"><code>$ ditto -x -k photos.zip .
 ditto: /Volumes/hzfull/photos/IMG_0004.raw: No space left on device
 ditto: Couldn't read pkzip signature.</code></pre>
 <ul>
 <li><code>ditto</code> 的退出状态为 1。</li>
 <li>6 个文件中有 4 个被完整写入，每个都与原文件逐字节一致。第五个文件 <code>IMG_0004.raw</code> 放不下，也没有留在磁盘上。第六个文件根本没有被创建。</li>
-<li>“Couldn't read pkzip signature”（无法读取 pkzip 签名）紧跟在写入失败之后出现。ZIP 本身并没有损坏：如下文所示，同一个文件之后能够正确解压。</li>
+<li><span lang="en">“Couldn't read pkzip signature”</span>（无法读取 pkzip 签名）紧跟在写入失败之后出现。ZIP 本身并没有损坏：如下文所示，同一个文件之后能够正确解压。</li>
 <li>ZIP 留在了磁盘上，磁盘只剩 1.7 MB 可用空间。</li>
 <li>它留下的文件夹和文件只有运行它的用户才能读取（文件夹权限为 700，文件为 600）。</li>
 </ul>
@@ -120,12 +120,12 @@ ditto: Couldn't read pkzip signature.</code></pre>
 <tr><th scope="col">工具</th><th scope="col">结果</th></tr>
 </thead>
 <tbody>
-<tr><th scope="row"><code>ditto -x -k</code></th><td data-label="结果">6 个文件中 4 个完整、1 个在失败后被删除、1 个未创建：“No space left on device”，退出状态 1</td></tr>
+<tr><th scope="row"><code>ditto -x -k</code></th><td data-label="结果">6 个文件中 4 个完整、1 个在失败后被删除、1 个未创建：<span lang="en">“No space left on device”</span>，退出状态 1</td></tr>
 <tr><th scope="row">HatchZip</th><td data-label="结果">完成：6 个文件全部解压，每个都与原文件逐字节一致，ZIP 已删除</td></tr>
 </tbody>
 </table>
 <p>下面是 HatchZip 的运行过程，预留空间降到了 5 MB，并用 <code>-y</code> 跳过确认提示：</p>
-<pre><code>$ hz extract photos.zip --keep-free 5M -y
+<pre lang="en"><code>$ hz extract photos.zip --keep-free 5M -y
 photos.zip  30.0 MB zip, 30.0 MB uncompressed in 7 entries
   available                    21.7 MB
   standard extraction needs    30.0 MB
@@ -133,12 +133,12 @@ photos.zip  30.0 MB zip, 30.0 MB uncompressed in 7 entries
   available after              21.7 MB
 Extraction complete: 7 entries in /Volumes/hzfull/photos. The archive was removed.</code></pre>
 <ul>
-<li>“standard extraction needs”是归档实用工具或 ditto 在这里所需的空间：30.0 MB，超过了 21.7 MB 的可用空间。</li>
-<li>“required”是 HatchZip 在运行过程中任一时刻所需的最大可用空间，“available after”是完成后剩余的空间。</li>
+<li><span lang="en">“standard extraction needs”</span>是归档实用工具或 ditto 在这里所需的空间：30.0 MB，超过了 21.7 MB 的可用空间。</li>
+<li>“required”是 HatchZip 在运行过程中任一时刻所需的最大可用空间，<span lang="en">“available after”</span>是完成后剩余的空间。</li>
 <li>这 7 个条目是 6 个文件和 ZIP 中的 <code>photos</code> 文件夹。HatchZip 会解压到以 ZIP 命名的文件夹中，所以文件最终位于 <code>photos/photos</code>。</li>
 </ul>
 <p>随后把每个文件与原文件进行了比较：</p>
-<pre><code>$ for f in photos/*.raw; do cmp "$f" "/Volumes/hzfull/photos/$f" &amp;&amp; echo "$f identical"; done
+<pre lang="en"><code>$ for f in photos/*.raw; do cmp "$f" "/Volumes/hzfull/photos/$f" &amp;&amp; echo "$f identical"; done
 photos/IMG_0001.raw identical
 photos/IMG_0002.raw identical
 photos/IMG_0003.raw identical
@@ -174,7 +174,7 @@ photos/IMG_0006.raw identical</code></pre>
 <section aria-labelledby="related">
 <h2 id="related">相关指南</h2>
 <ul>
-<li><a href="zh-unzip-disk-full.html">Linux 和 macOS 上 unzip 提示“write error (disk full?)”：原因与解决方法</a></li>
+<li><a href="zh-unzip-disk-full.html">Linux 和 macOS 上 unzip 提示<span lang="en">“write error (disk full?)”</span>：原因与解决方法</a></li>
 <li><a href="zh-not-enough-space-to-extract.html">磁盘空间不足，无法解压 ZIP、RAR 或 7z：解决方法</a></li>
 <li><a href="zh-space.html">解压需要多少空间？</a></li>
 <li><a href="zh-extract-damaged-archive.html">如何解压损坏或未下载完整的压缩包</a></li>

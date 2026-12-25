@@ -84,7 +84,7 @@
 <section aria-labelledby="why">
 <h2 id="why">WinRAR 和 7-Zip 为什么提示空间不足</h2>
 <p>普通解压只是把数据从压缩包中复制出来。运行期间不会删除任何东西，所以驱动器必须在同一时刻容纳压缩包和每一个解压出的文件。游戏数据大多是几乎无法压缩的纹理、音频和视频，所以解压后的游戏通常与压缩包大小相近甚至更大，总共需要约两倍于压缩包的空间。</p>
-<p>WinRAR 会针对某个文件提示“Not enough disk space for”，或者“Write error in the file”；7-Zip 会转述 Windows 的“There is not enough space on the disk”。这些提示的其他原因，例如临时文件夹位于已满的驱动器上，或者 FAT32 驱动器拒绝 4 GiB 及以上的文件，见 <a href="zh-winrar-not-enough-space.html">WinRAR</a> 和 <a href="zh-7zip-not-enough-space.html">7-Zip</a> 指南。</p>
+<p>WinRAR 会针对某个文件提示<span lang="en">“Not enough disk space for”</span>，或者<span lang="en">“Write error in the file”</span>；7-Zip 会转述 Windows 的<span lang="en">“There is not enough space on the disk”</span>。这些提示的其他原因，例如临时文件夹位于已满的驱动器上，或者 FAT32 驱动器拒绝 4 GiB 及以上的文件，见 <a href="zh-winrar-not-enough-space.html">WinRAR</a> 和 <a href="zh-7zip-not-enough-space.html">7-Zip</a> 指南。</p>
 </section>
 
 <section aria-labelledby="how">
@@ -97,9 +97,9 @@
 <section aria-labelledby="windows">
 <h2 id="windows">Windows 上的分步说明</h2>
 <ol>
-<li>从 <a href="https://github.com/xevrion/hatchzip/releases/latest">GitHub 上的最新版本</a>下载 <a href="https://github.com/xevrion/hatchzip/releases/latest/download/HatchZip-x64-setup.exe"><code>HatchZip-x64-setup.exe</code></a>。它只为当前用户安装，不需要管理员权限，并会添加右键菜单。它支持 Windows 10 和 11。Windows 版下载文件目前还没有代码签名，所以 Windows 可能会显示“Windows protected your PC”（Windows 已保护你的电脑）：选择<strong>更多信息</strong>（More info），再选择<strong>仍要运行</strong>（Run anyway）。<a href="verify.html">校验你下载的文件（英文）</a>介绍了如何先检查这个文件。</li>
+<li>从 <a href="https://github.com/xevrion/hatchzip/releases/latest">GitHub 上的最新版本</a>下载 <a href="https://github.com/xevrion/hatchzip/releases/latest/download/HatchZip-x64-setup.exe"><code>HatchZip-x64-setup.exe</code></a>。它只为当前用户安装，不需要管理员权限，并会添加右键菜单。它支持 Windows 10 和 11。Windows 版下载文件目前还没有代码签名，所以 Windows 可能会显示<span lang="en">“Windows protected your PC”</span>（Windows 已保护你的电脑）：选择<strong>更多信息</strong>（<span lang="en">More info</span>），再选择<strong>仍要运行</strong>（<span lang="en">Run anyway</span>）。<a href="verify.html">校验你下载的文件（英文）</a>介绍了如何先检查这个文件。</li>
 <li>把压缩包放在游戏最终要安装到的驱动器上。删除压缩包只会释放它所在驱动器的空间；目标位于另一个驱动器时，HatchZip 会说明删除压缩包不会在那里释放空间。</li>
-<li>右键单击压缩包，选择 <strong>HatchZip</strong>，再选择 <strong>Extract here</strong>。在 Windows 11 上，该菜单位于<strong>显示更多选项</strong>中。要先选择目标文件夹，请改选 <strong>Extract files…</strong>。也可以从“开始”菜单打开 HatchZip，打开压缩包，然后选择<strong>解压</strong>。</li>
+<li>右键单击压缩包，选择 <strong>HatchZip</strong>，再选择 <strong>Extract here</strong>。在 Windows 11 上，该菜单位于<strong>显示更多选项</strong>中。要先选择目标文件夹，请改选 <strong><span lang="en">Extract files…</span></strong>。也可以从“开始”菜单打开 HatchZip，打开压缩包，然后选择<strong>解压</strong>。</li>
 <li>开始之前，先看空间计划。HatchZip 会在改动任何内容之前显示文件是否放得下，以及解压在最紧张的时刻需要多少空间。如果放不下，它会说明，并且不做任何改动。</li>
 <li>除非需要，不要改动预留空间。HatchZip 默认在驱动器上保留 2 GB 可用空间，确保它永远不会被完全占满，因为 Windows 和游戏启动器都需要这些空间。这是<strong>文件 &gt; 设置…</strong>中的<strong>预留空间</strong>设置，单位为 GB。调低它可以让空间紧张的解压放得下。</li>
 </ol>
@@ -119,7 +119,7 @@
 <tr><th scope="row">用 7-Zip 默认设置创建的 7z</th><td data-label="能否就地释放？">暂时不能在块内部释放。一个固实块要全部解压后才会被释放，而默认设置可能把整个压缩包放进一个块中。这时它需要的空间与普通解压差不多，HatchZip 会在开始之前说明这一点。</td></tr>
 <tr><th scope="row">非固实的 RAR 4 和 RAR 5，单个文件和分卷</th><td data-label="能否就地释放？">能，一次一个文件。每个分卷在所有涉及它的文件都解压出来后就会被删除。</td></tr>
 <tr><th scope="row">固实 RAR</th><td data-label="能否就地释放？">不能。只能在保留压缩包的情况下解压，因此需要完整的空间。就地解压时，它会在改动任何内容之前被拒绝。</td></tr>
-<tr><th scope="row">tar、<code>.tar.gz</code>、<code>.tar.bz2</code></th><td data-label="能否就地释放？">能。压缩的 tar 包通过释放文件部分空间（hole punching）来释放，NTFS 支持这一功能。</td></tr>
+<tr><th scope="row">tar、<code>.tar.gz</code>、<code>.tar.bz2</code></th><td data-label="能否就地释放？">能。压缩的 tar 包通过释放文件部分空间（<span lang="en">hole punching</span>）来释放，NTFS 支持这一功能。</td></tr>
 </tbody>
 </table>
 <p>你不需要知道自己的压缩包是哪一种。空间计划已经考虑到这一点：如果一个 7z 中有一个块占了压缩包的大部分，它会说明所需空间的大部分是一个固实块，只有完全解压后才能释放。完整列表见<a href="https://github.com/xevrion/hatchzip#supported-formats">支持的格式表（英文）</a>。</p>
