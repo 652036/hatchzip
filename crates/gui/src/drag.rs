@@ -194,6 +194,7 @@ pub fn extract(source: &Source, entries: &[PathBuf], work: &Path) -> Result<Path
             on_commit: Box::new(|_| {}),
         },
         keep_free: source.keep_free,
+        existing: None,
     };
     match run.execute()? {
         Outcome::Finished(_) => Ok(out),

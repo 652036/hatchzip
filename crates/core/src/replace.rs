@@ -136,10 +136,19 @@ fn case_pair(paths: &[PathBuf]) -> Option<(&Path, &Path)> {
         .map(|w| (w[0].1, w[1].1))
 }
 
+/// Creates `parent` if it has not already been created in this phase.
+fn ensure_parent_dir(parent: &Path, created: &mut HashSet<PathBuf>) -> Result<()> {
+    if !created.contains(parent) {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+        created.insert(parent.to_path_buf());
+    }
+    Ok(())
+}
+
 /// Moves every file at the path of an entry of `job` into the folder, then
 /// flushes the moves. A resume runs it again until the journal says it is
 /// done; a file already moved is no longer at its path, so it moves once.
-pub(crate) fn set_aside(job: &Job, out: &Path) -> Result<()> {
+pub(crate) fn set_aside(job: &Job, out: &Path, precomputed: Option<&[PathBuf]>) -> Result<()> {
     let aside = folder(out);
     if let Err(e) = fs::create_dir(&aside)
         && e.kind() != io::ErrorKind::AlreadyExists
@@ -152,12 +161,22 @@ pub(crate) fn set_aside(job: &Job, out: &Path) -> Result<()> {
             aside.display()
         );
     }
-    for rel in found(job, out) {
-        let from = out.join(&rel);
-        let to = aside.join(&rel);
+    let scanned;
+    let to_move: &[PathBuf] = match precomputed {
+        Some(list) => list,
+        None => {
+            scanned = found(job, out);
+            &scanned
+        }
+    };
+    let mut verified_ancestors = HashSet::new();
+    let mut created_dirs = HashSet::new();
+    for rel in to_move {
+        let from = out.join(rel);
+        let to = aside.join(rel);
         // The open checked the way to every entry; this is the way into
         // the folder, which a crashed run left for anyone to change.
-        if let Some(via) = engine::link_on_the_way(&aside, &rel) {
+        if let Some(via) = engine::link_on_the_way_cached(&aside, rel, &mut verified_ancestors) {
             bail!(
                 "{} is a link, and {} would be moved through it. Nothing was extracted",
                 aside.join(via).display(),
@@ -165,7 +184,7 @@ pub(crate) fn set_aside(job: &Job, out: &Path) -> Result<()> {
             );
         }
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            ensure_parent_dir(parent, &mut created_dirs)?;
         }
         if fs::symlink_metadata(&to).is_ok() {
             bail!(
@@ -175,8 +194,17 @@ pub(crate) fn set_aside(job: &Job, out: &Path) -> Result<()> {
             );
         }
         // A rename moves a link itself, never what it points to.
-        fs::rename(&from, &to)
-            .with_context(|| format!("moving {} to {}", from.display(), to.display()))?;
+        match fs::rename(&from, &to) {
+            Ok(()) => {}
+            Err(e) if precomputed.is_some() && e.kind() == io::ErrorKind::NotFound => {
+                // File vanished between preflight scan and set-aside; nothing to move.
+                continue;
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("moving {} to {}", from.display(), to.display()));
+            }
+        }
         engine::crash_point("set-aside");
     }
     let rels: Vec<&Path> = job
@@ -201,18 +229,19 @@ pub(crate) fn put_back(out: &Path, over: bool) -> Result<usize> {
     let mut files = Vec::new();
     walk(&aside, &aside, &mut files)?;
     let mut stay = 0;
+    let mut verified_ancestors = HashSet::new();
+    let mut created_dirs = HashSet::new();
     for rel in &files {
         let from = aside.join(rel);
         let to = out.join(rel);
-        if engine::link_on_the_way(out, rel).is_some() {
+        if engine::link_on_the_way_cached(out, rel, &mut verified_ancestors).is_some() {
             stay += 1;
             continue;
         }
         match fs::symlink_metadata(&to) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if let Some(parent) = to.parent() {
-                    fs::create_dir_all(parent)
-                        .with_context(|| format!("creating {}", parent.display()))?;
+                    ensure_parent_dir(parent, &mut created_dirs)?;
                 }
             }
             Ok(m) if over && !m.is_dir() => {}
@@ -242,6 +271,8 @@ pub(crate) fn settle(out: &Path, r: &Replace) -> Result<()> {
     let aside = folder(out);
     let chosen = r.keep.iter().map(|p| (p, false));
     let mut done: Vec<&Path> = Vec::new();
+    let mut verified_ancestors = HashSet::new();
+    let mut created_dirs = HashSet::new();
     for (rel, both) in chosen.chain(r.both.iter().map(|p| (p, true))) {
         let from = aside.join(rel);
         if fs::symlink_metadata(&from).is_err() {
@@ -249,7 +280,7 @@ pub(crate) fn settle(out: &Path, r: &Replace) -> Result<()> {
             continue;
         }
         let to = out.join(rel);
-        if let Some(via) = engine::link_on_the_way(out, rel) {
+        if let Some(via) = engine::link_on_the_way_cached(out, rel, &mut verified_ancestors) {
             bail!(
                 "{} could not be put back: {} is a link. It is kept in {}. Remove the link, then \
                  resume the extraction to finish",
@@ -259,7 +290,7 @@ pub(crate) fn settle(out: &Path, r: &Replace) -> Result<()> {
             );
         }
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            ensure_parent_dir(parent, &mut created_dirs)?;
         }
         if both && fs::symlink_metadata(&to).is_ok() {
             let beside = free_name(&to);

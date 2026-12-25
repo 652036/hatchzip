@@ -61,6 +61,8 @@ struct Frame {
     checksum: bool,
     /// The window the header declares, in bytes.
     window: u64,
+    /// Uncompressed content size declared by the frame header, if present.
+    content_size: Option<u64>,
     /// The dictionary the header names, if any.
     dictionary: Option<u32>,
 }
@@ -235,6 +237,7 @@ fn parse_frames<R: Read + Seek>(reader: &mut R, len: u64, from: u64) -> Result<V
             end: pos,
             checksum,
             window,
+            content_size: content,
             dictionary,
         });
         at = pos;
@@ -570,8 +573,16 @@ fn decode_zstd_frame(
     frame_num: u64,
     max_block_bytes: usize,
 ) -> Result<DecodedZstd> {
+    if f.content_size
+        .is_some_and(|size| size > max_block_bytes as u64)
+    {
+        return Ok(DecodedZstd::StreamSerial);
+    }
     let mut decoder = build_zstd_decoder(storage, f, frame_num)?;
-    let mut out = Vec::new();
+    let mut out = match f.content_size {
+        Some(size) => Vec::with_capacity(size as usize),
+        None => Vec::new(),
+    };
     let mut chunk = [0u8; 64 * 1024];
     loop {
         let n = decoder
@@ -1315,7 +1326,7 @@ mod tests {
     #[test]
     fn a_bare_zstd_file_is_not_an_archive() {
         let (_dir, storage) = storage_of("notar", "notar.zst");
-        let err = match super::super::open(&storage, None, None) {
+        let err = match super::super::open(&storage, None, None, false) {
             Ok(_) => panic!("a plain zstd file opened as an archive"),
             Err(e) => format!("{e:#}"),
         };
@@ -1445,5 +1456,79 @@ mod tests {
                 "block={block}: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn decode_zstd_frame_short_circuits_oversized_and_buffers_at_boundary() {
+        let payload = vec![b'x'; 4096];
+        let known_bytes = zstd::bulk::compress(&payload, 1).unwrap();
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let known_path = dir.path().join("known.zst");
+        std::fs::write(&known_path, &known_bytes).unwrap();
+        let known_storage = Arc::new(Storage::open(&known_path, false).unwrap());
+        let known_frames = parse_frames(
+            &mut known_storage.reader(None),
+            known_storage.original_len(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(known_frames.len(), 1);
+        assert_eq!(known_frames[0].content_size, Some(payload.len() as u64));
+
+        // Exact boundary stays buffered.
+        match decode_zstd_frame(&known_storage, &known_frames[0], 0, payload.len()).unwrap() {
+            DecodedZstd::Buffered(buf) => assert_eq!(buf, payload),
+            DecodedZstd::StreamSerial => panic!("expected buffered decode at exact budget"),
+        }
+
+        // Above budget short-circuits before opening the decoder (even with corrupt body).
+        let mut corrupt_bytes = known_bytes.clone();
+        let last = corrupt_bytes.len() - 1;
+        corrupt_bytes[last] ^= 0xFF;
+        let corrupt_path = dir.path().join("corrupt.zst");
+        std::fs::write(&corrupt_path, &corrupt_bytes).unwrap();
+        let corrupt_storage = Arc::new(Storage::open(&corrupt_path, false).unwrap());
+        let corrupt_frame = Frame {
+            start: 0,
+            end: corrupt_bytes.len() as u64,
+            checksum: false,
+            window: payload.len() as u64,
+            content_size: Some(payload.len() as u64),
+            dictionary: None,
+        };
+        assert!(matches!(
+            decode_zstd_frame(&corrupt_storage, &corrupt_frame, 0, payload.len() - 1).unwrap(),
+            DecodedZstd::StreamSerial
+        ));
+
+        // Streaming frame without Frame_Content_Size falls back at runtime when exceeding budget.
+        let mut streaming_bytes = Vec::new();
+        {
+            let mut enc = zstd::stream::write::Encoder::new(&mut streaming_bytes, 1).unwrap();
+            std::io::Write::write_all(&mut enc, &payload).unwrap();
+            enc.finish().unwrap();
+        }
+        let streaming_path = dir.path().join("streaming.zst");
+        std::fs::write(&streaming_path, &streaming_bytes).unwrap();
+        let streaming_storage = Arc::new(Storage::open(&streaming_path, false).unwrap());
+        let streaming_frames = parse_frames(
+            &mut streaming_storage.reader(None),
+            streaming_storage.original_len(),
+            0,
+        )
+        .unwrap();
+        assert_eq!(streaming_frames.len(), 1);
+        assert_eq!(streaming_frames[0].content_size, None);
+        assert!(matches!(
+            decode_zstd_frame(
+                &streaming_storage,
+                &streaming_frames[0],
+                0,
+                payload.len() - 1
+            )
+            .unwrap(),
+            DecodedZstd::StreamSerial
+        ));
     }
 }

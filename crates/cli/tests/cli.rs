@@ -236,6 +236,83 @@ fn list_shows_every_entry_without_touching_anything() {
 }
 
 #[test]
+fn list_quiet_omits_summary_and_multi_archive_lists_both() {
+    let tmp = TempDir::new().unwrap();
+    let (a, files) = small_zip(tmp.path());
+    let b = tmp.path().join("second.zip");
+    fs::copy(&a, &b).unwrap();
+
+    let quiet = hatchzip(&["list", "--quiet", a.to_str().unwrap()], &[]);
+    assert_ok(&quiet);
+    let qtext = stdout(&quiet).replace('\\', "/");
+    for name in files.keys() {
+        assert!(qtext.contains(name.as_str()), "{name} missing");
+    }
+    assert!(
+        !qtext.contains("uncompressed"),
+        "summary should be omitted: {qtext}"
+    );
+
+    let multi = hatchzip(&["list", a.to_str().unwrap(), b.to_str().unwrap()], &[]);
+    assert_ok(&multi);
+    let mtext = stdout(&multi);
+    assert!(mtext.contains("second.zip"));
+
+    let multi_json = hatchzip(
+        &["list", "--json", a.to_str().unwrap(), b.to_str().unwrap()],
+        &[],
+    );
+    assert_ok(&multi_json);
+    let doc: serde_json::Value = serde_json::from_slice(&multi_json.stdout).unwrap();
+    assert_eq!(doc["archives"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn list_and_list_json_handle_broken_pipe_cleanly() {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("many.zip");
+    {
+        let f = fs::File::create(&archive).unwrap();
+        let mut w = zip::ZipWriter::new(f);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for i in 0..4_000 {
+            w.start_file(format!("dir_{:02}/entry_{i:05}.txt", i % 20), opts)
+                .unwrap();
+            std::io::Write::write_all(&mut w, b"x").unwrap();
+        }
+        w.finish().unwrap();
+    }
+
+    for args in [
+        vec!["list", archive.to_str().unwrap()],
+        vec!["list", "--json", archive.to_str().unwrap()],
+    ] {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hatchzip"))
+            .args(&args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdout_pipe = child.stdout.take().unwrap();
+        let mut first = [0u8; 16];
+        let _ = stdout_pipe.read(&mut first).unwrap();
+        drop(stdout_pipe);
+        let output = child.wait_with_output().unwrap();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "args={args:?} status={:?} stderr={stderr}",
+            output.status
+        );
+        assert!(stderr.is_empty(), "args={args:?} stderr={stderr}");
+    }
+}
+
+#[test]
 fn list_json_reports_archive_metadata_and_entries() {
     let tmp = TempDir::new().unwrap();
     let (archive, _) = small_zip(tmp.path());

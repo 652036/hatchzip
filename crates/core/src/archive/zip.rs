@@ -23,6 +23,7 @@ struct Zip {
     storage: Arc<Storage>,
     meta: Arc<ZipArchiveMetadata>,
     password: Option<String>,
+    needs_writable_check: bool,
 }
 
 /// Opens the archive. The zip crate defaults to scanning the whole file for
@@ -49,13 +50,14 @@ pub fn open(
     storage: &Arc<Storage>,
     tail: Option<Arc<Tail>>,
     password: Option<&str>,
+    writable: bool,
 ) -> Result<Opened> {
     if tail.is_none() {
         refuse_lone_segment(storage)?;
     }
     let resuming = tail.clone();
     let mut zip = open_archive(move || storage.reader(tail.clone()))?;
-    let (tail_start, utc_mtimes) = match resuming {
+    let (tail_start, utc_mtimes, needs_writable_check) = match resuming {
         Some(t) => {
             let utc_mtimes = zip
                 .central_directory_start()
@@ -64,38 +66,72 @@ pub fn open(
                 .and_then(|o| t.bytes.get(o..))
                 .map(|cd| extract_utc_mtimes_from_cd(cd, zip.len()))
                 .unwrap_or_default();
-            (t.start, utc_mtimes)
+            (t.start, utc_mtimes, false)
         }
-        None => fresh_checks(&mut zip, storage.reader(None))?,
+        None => {
+            let (tail_start, utc_mtimes) = fresh_checks(&mut zip, storage.reader(None), writable)?;
+            (tail_start, utc_mtimes, !writable)
+        }
     };
-    listing("zip", storage, zip, tail_start, utc_mtimes, password)
+    listing(
+        "zip",
+        storage,
+        zip,
+        tail_start,
+        utc_mtimes,
+        password,
+        needs_writable_check,
+    )
 }
 
-/// Refusals made before anything is touched, and where the tail starts:
-/// after the last entry's data. `records` reads the central directory the
-/// zip crate was given.
-fn fresh_checks<R: Read + Seek>(
-    zip: &mut ZipArchive<R>,
-    records: Reader,
-) -> Result<(u64, Vec<Option<SystemTime>>)> {
+/// Verifies entries do not overlap and computes exact `tail_start`. Because
+/// `has_overlapping_entries` guarantees entry `[header_start, data_end)` ranges
+/// are strictly disjoint and non-empty, the entry with the highest
+/// `header_start` also has the highest `data_start + compressed_size`, so only
+/// that single entry needs `by_index_raw`.
+fn check_overlaps_and_tail<R: Read + Seek>(zip: &mut ZipArchive<R>) -> Result<u64> {
     if zip.has_overlapping_entries()? {
         bail!(
             "entries in this archive overlap, which in-place extraction \
              cannot handle safely"
         );
     }
+    let meta = zip.metadata();
+    let mut last: Option<(usize, u64)> = None;
+    for i in 0..meta.len() {
+        let h = meta.entry(i)?.header_start();
+        if last.is_none_or(|(_, best)| h > best) {
+            last = Some((i, h));
+        }
+    }
+    let Some((last_idx, _)) = last else {
+        return Ok(0);
+    };
+    let f = zip.by_index_raw(last_idx)?;
+    Ok(f.data_start().unwrap_or(f.header_start()) + f.compressed_size())
+}
+
+/// Refusals made before anything is touched, and where the tail starts:
+/// after the last entry's data on writable opens, or the central directory
+/// start on read-only opens. `records` reads the central directory the
+/// zip crate was given.
+fn fresh_checks<R: Read + Seek>(
+    zip: &mut ZipArchive<R>,
+    records: Reader,
+    writable: bool,
+) -> Result<(u64, Vec<Option<SystemTime>>)> {
     let utc_mtimes = check_records(
         records,
         zip.central_directory_start(),
         zip.has_duplicate_names(),
         zip.len(),
     )?;
-    let mut end = 0;
-    for i in 0..zip.len() {
-        let f = zip.by_index_raw(i)?;
-        end = end.max(f.data_start().unwrap_or(f.header_start()) + f.compressed_size());
-    }
-    Ok((end, utc_mtimes))
+    let tail_start = if writable {
+        check_overlaps_and_tail(zip)?
+    } else {
+        zip.central_directory_start()
+    };
+    Ok((tail_start, utc_mtimes))
 }
 
 /// Parses UTC modification time from a central directory record's extra
@@ -165,9 +201,11 @@ fn listing<R: Read + Seek>(
     tail_start: u64,
     utc_mtimes: Vec<Option<SystemTime>>,
     password: Option<&str>,
+    needs_writable_check: bool,
 ) -> Result<Opened> {
     let meta = zip.metadata();
     let mut units = Vec::with_capacity(meta.len());
+    let mut zip_time_cache = fsutil::ZipTimeCache::new();
     for index in 0..meta.len() {
         let e = meta.entry(index)?;
         let name = e.name().map(|n| n.into_owned()).unwrap_or_default();
@@ -215,7 +253,7 @@ fn listing<R: Read + Seek>(
                     .get(index)
                     .copied()
                     .flatten()
-                    .or_else(|| e.last_modified().and_then(fsutil::zip_time)),
+                    .or_else(|| e.last_modified().and_then(|dt| zip_time_cache.convert(dt))),
             }],
             encrypted: e.encrypted(),
         });
@@ -227,6 +265,7 @@ fn listing<R: Read + Seek>(
             storage: storage.clone(),
             meta,
             password: password.map(str::to_owned),
+            needs_writable_check,
         }),
         units,
         tail_start,
@@ -301,6 +340,18 @@ impl Format for Zip {
             codec,
             crc: Some(e.crc32()),
         }))
+    }
+
+    fn prepare_writable(&self) -> Result<Option<u64>> {
+        if !self.needs_writable_check {
+            return Ok(None);
+        }
+        // Safety: the metadata was parsed from this same archive, and nothing
+        // has been truncated yet on a fresh read-only open being promoted.
+        let mut zip = unsafe {
+            ZipArchive::unsafe_new_with_metadata(self.storage.reader(None), self.meta.clone())
+        };
+        Ok(Some(check_overlaps_and_tail(&mut zip)?))
     }
 }
 
@@ -1186,7 +1237,7 @@ pub fn open_split(
                 .and_then(extract_utc_mtime)
         })
         .collect();
-    listing(SPLIT, storage, zip, tail_start, utc_mtimes, password)
+    listing(SPLIT, storage, zip, tail_start, utc_mtimes, password, false)
 }
 
 /// [`rebuild_index`] for a native split ZIP. The records of the entries
@@ -1643,7 +1694,7 @@ mod tests {
             let path = dir.join(format!("{label}.zip"));
             std::fs::write(&path, &bytes).unwrap();
             let storage = Arc::new(Storage::open(&path, false).unwrap());
-            let fresh = open(&storage, None, None).unwrap();
+            let fresh = open(&storage, None, None, false).unwrap();
             let want = UNIX_EPOCH + Duration::from_secs(expected_secs);
             assert_eq!(fresh.units[0].items[0].mtime, Some(want), "{label} fresh");
 
@@ -1658,7 +1709,7 @@ mod tests {
             let resumed_storage = Arc::new(
                 Storage::from_parts(&[(path.clone(), bytes.len() as u64)], false).unwrap(),
             );
-            let resumed = open(&resumed_storage, Some(tail), None).unwrap();
+            let resumed = open(&resumed_storage, Some(tail), None, false).unwrap();
             assert_eq!(
                 resumed.units[0].items[0].mtime,
                 Some(want),
@@ -1827,5 +1878,43 @@ mod tests {
         let err = refuse_lone_segment(&storage).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(format!("{err:#}").contains("split ZIP"), "{err:#}");
+    }
+
+    #[test]
+    fn read_only_fresh_zip_open_skips_local_header_reads() {
+        use ::zip::ZipWriter;
+        use ::zip::write::SimpleFileOptions;
+        use std::io::Write;
+
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut w = ZipWriter::new(&mut buf);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            w.start_file("a.txt", opts).unwrap();
+            w.write_all(b"hello").unwrap();
+            w.start_file("b.txt", opts).unwrap();
+            w.write_all(b"world").unwrap();
+            w.finish().unwrap();
+        }
+        let mut bytes = buf.into_inner();
+        // Corrupt the first local file header signature so any local header
+        // read fails immediately, while the central directory remains valid.
+        assert_eq!(&bytes[0..4], b"PK\x03\x04");
+        bytes[0..4].copy_from_slice(b"XXXX");
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().join("no-local-reads.zip");
+        std::fs::write(&path, &bytes).unwrap();
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+
+        let opened = open(&storage, None, None, false).unwrap();
+        assert_eq!(opened.units.len(), 2);
+
+        // Promoting to writable must read local headers and reject the corrupt header.
+        assert!(opened.format.prepare_writable().is_err());
+
+        // Opening writable directly must also read local headers and fail.
+        let writable_storage = Arc::new(Storage::open(&path, true).unwrap());
+        assert!(open(&writable_storage, None, None, true).is_err());
     }
 }

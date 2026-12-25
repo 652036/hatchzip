@@ -249,8 +249,11 @@ pub fn open(
         return Ok(State::Resume(job, journal));
     }
     let mut job = Job::open(primary, writable, password, reads.clone())?;
-    if writable && job.format_name == crate::archive::SPLIT_ZIP {
-        paths.check_stub()?;
+    if writable {
+        job.ensure_layout()?;
+        if job.format_name == crate::archive::SPLIT_ZIP {
+            paths.check_stub()?;
+        }
     }
     if let Some(given) = only {
         job.select(given)?;
@@ -315,6 +318,8 @@ pub fn promote_for_extract(
     if paths.exists() || !job.storage.matches_disk() {
         return Ok(None);
     }
+    job.prepare_writable()?;
+    job.ensure_layout()?;
     if job.format_name == crate::archive::SPLIT_ZIP {
         paths.check_stub()?;
     }
@@ -966,10 +971,30 @@ pub fn begin(
     keep_archive: bool,
     replace: Option<&crate::replace::Choices>,
 ) -> Result<Journal> {
+    begin_with_existing(job, paths, output, keep_archive, replace, None)
+}
+
+/// Like [`begin`], but reuses `precomputed_found` when the caller already ran
+/// [`existing`] without pausing for user input.
+pub fn begin_with_existing(
+    job: &Job,
+    paths: &Paths,
+    output: PathBuf,
+    keep_archive: bool,
+    replace: Option<&crate::replace::Choices>,
+    precomputed_found: Option<&[PathBuf]>,
+) -> Result<Journal> {
     // Front ends ask earlier; the folder may have changed since.
     job.check_case(&output)?;
     check_destination(&output, false)?;
-    let found = existing(job, &output)?;
+    let scanned;
+    let found: &[PathBuf] = match precomputed_found {
+        Some(f) => f,
+        None => {
+            scanned = existing(job, &output)?;
+            &scanned
+        }
+    };
     if let Some(first) = found.first()
         && replace.is_none()
     {
@@ -1011,10 +1036,11 @@ pub fn begin(
     }
     // A choice for a file that has gone since it was made has nothing to
     // keep.
+    let found_set: HashSet<&Path> = found.iter().map(PathBuf::as_path).collect();
     let only_found = |paths: &[PathBuf]| -> Vec<PathBuf> {
         paths
             .iter()
-            .filter(|p| found.contains(p))
+            .filter(|p| found_set.contains(p.as_path()))
             .cloned()
             .collect()
     };

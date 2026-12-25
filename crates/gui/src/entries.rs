@@ -36,9 +36,23 @@ struct Node {
     dir: bool,
     link: bool,
     expanded: bool,
+    sorted: bool,
     /// Chosen for "Extract selected…". A folder brings everything inside.
     selected: bool,
     children: Vec<usize>,
+}
+
+fn cmp_names(a: &str, b: &str) -> std::cmp::Ordering {
+    let ci = if a.is_ascii() && b.is_ascii() {
+        a.bytes()
+            .map(|c| c.to_ascii_lowercase())
+            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
+    } else {
+        a.chars()
+            .flat_map(char::to_lowercase)
+            .cmp(b.chars().flat_map(char::to_lowercase))
+    };
+    ci.then_with(|| a.cmp(b))
 }
 
 /// What a drag out of the tree takes: each path with whether it is a
@@ -64,43 +78,46 @@ pub struct Entries {
 
 impl Entries {
     pub fn new(entries: Vec<Entry>) -> Self {
+        let mut nodes = Vec::with_capacity(entries.len().saturating_add(1));
+        nodes.push(Node {
+            dir: true,
+            ..Default::default()
+        });
         let mut tree = Self {
-            nodes: vec![Node {
-                dir: true,
-                ..Default::default()
-            }],
+            nodes,
             visible: Vec::new(),
             anchor: None,
             selected_nodes: BTreeSet::new(),
             chosen_count: 0,
         };
-        let mut folders: HashMap<(usize, String), usize> = HashMap::new();
-        for entry in entries {
-            let parts: Vec<_> = entry
+        let mut folders: HashMap<(usize, &str), usize> = HashMap::new();
+        let mut ancestors: Vec<usize> = Vec::new();
+        for entry in &entries {
+            let mut parts = entry
                 .path
                 .split(['/', '\\'])
                 .filter(|p| !p.is_empty() && *p != ".")
-                .collect();
+                .peekable();
+            let has_parts = parts.peek().is_some();
             let mut parent = 0;
-            let mut ancestors = vec![0];
-            for (i, part) in parts.iter().enumerate() {
-                let dir = i + 1 < parts.len() || entry.kind == Kind::Dir;
-                let existing = dir
-                    .then(|| folders.get(&(parent, (*part).to_string())).copied())
-                    .flatten();
+            ancestors.clear();
+            ancestors.push(0);
+            while let Some(part) = parts.next() {
+                let dir = parts.peek().is_some() || entry.kind == Kind::Dir;
+                let existing = dir.then(|| folders.get(&(parent, part)).copied()).flatten();
                 let child = if let Some(child) = existing {
                     child
                 } else {
                     let child = tree.nodes.len();
                     tree.nodes.push(Node {
-                        name: (*part).to_string(),
+                        name: part.to_string(),
                         parent,
                         dir,
                         ..Default::default()
                     });
                     tree.nodes[parent].children.push(child);
                     if dir {
-                        folders.insert((parent, (*part).to_string()), child);
+                        folders.insert((parent, part), child);
                     }
                     child
                 };
@@ -109,25 +126,15 @@ impl Entries {
                     ancestors.push(child);
                 }
             }
-            if !parts.is_empty() && entry.kind != Kind::Dir {
+            if has_parts && entry.kind != Kind::Dir {
                 tree.nodes[parent].size = entry.size;
                 tree.nodes[parent].link = entry.kind != Kind::File;
-                for node in ancestors {
+                for &node in &ancestors {
                     tree.nodes[node].size = tree.nodes[node].size.saturating_add(entry.size);
                 }
             }
         }
         drop(folders);
-        // Names are kept once in the tree. Sort each folder only after all
-        // entries have been collected, then discard the temporary sort keys.
-        for i in 0..tree.nodes.len() {
-            let mut children = std::mem::take(&mut tree.nodes[i].children);
-            children.sort_by_cached_key(|&child| {
-                let node = &tree.nodes[child];
-                (!node.dir, node.name.to_lowercase(), node.name.clone())
-            });
-            tree.nodes[i].children = children;
-        }
         if let [root] = tree.nodes[0].children.as_slice() {
             let root = *root;
             if tree.nodes[root].dir {
@@ -138,8 +145,28 @@ impl Entries {
         tree
     }
 
+    fn ensure_sorted(&mut self, node: usize) {
+        if self.nodes[node].sorted {
+            return;
+        }
+        self.nodes[node].sorted = true;
+        if self.nodes[node].children.len() <= 1 {
+            return;
+        }
+        let mut children = std::mem::take(&mut self.nodes[node].children);
+        children.sort_by(|&a, &b| {
+            let na = &self.nodes[a];
+            let nb = &self.nodes[b];
+            (!na.dir)
+                .cmp(&(!nb.dir))
+                .then_with(|| cmp_names(&na.name, &nb.name))
+        });
+        self.nodes[node].children = children;
+    }
+
     fn rebuild(&mut self) {
         self.visible.clear();
+        self.ensure_sorted(0);
         let mut stack: Vec<_> = self.nodes[0]
             .children
             .iter()
@@ -149,6 +176,7 @@ impl Entries {
         while let Some((node, depth)) = stack.pop() {
             self.visible.push((node, depth));
             if self.nodes[node].expanded {
+                self.ensure_sorted(node);
                 stack.extend(
                     self.nodes[node]
                         .children
@@ -179,6 +207,7 @@ impl Entries {
             self.visible.drain(row + 1..end);
             Some((false, count))
         } else {
+            self.ensure_sorted(node);
             let mut stack: Vec<_> = self.nodes[node]
                 .children
                 .iter()
@@ -189,6 +218,7 @@ impl Entries {
             while let Some((child, child_depth)) = stack.pop() {
                 added.push((child, child_depth));
                 if self.nodes[child].expanded {
+                    self.ensure_sorted(child);
                     stack.extend(
                         self.nodes[child]
                             .children
@@ -822,6 +852,105 @@ mod tests {
         model.toggle(0, Some(false));
         assert_eq!(model.choose(1, 2), 1);
         assert_eq!(model.chosen(), ["z.txt"]);
+    }
+
+    #[test]
+    fn lazy_sorting_defers_collapsed_folders_and_orders_mixed_and_non_ascii_names() {
+        let mut tree = Entries::new(vec![
+            file("a/zeta.txt", 1),
+            file("a/Alpha.txt", 1),
+            file("a/alpha.txt", 1),
+            file("a/\u{00c4}pfel.txt", 1),
+            file("a/\u{00e4}pfel.txt", 1),
+            file("a/sub/b.txt", 1),
+            file("b/2.txt", 1),
+            file("b/1.txt", 1),
+        ]);
+        // Root is sorted, while collapsed top-level folders stay unsorted until expanded.
+        assert!(tree.nodes[0].sorted);
+        let a_idx = tree.nodes[0].children[0];
+        let b_idx = tree.nodes[0].children[1];
+        assert_eq!(tree.nodes[a_idx].name, "a");
+        assert_eq!(tree.nodes[b_idx].name, "b");
+        assert!(!tree.nodes[a_idx].sorted);
+        assert!(!tree.nodes[b_idx].sorted);
+
+        // Expanding `a` sorts it once with directories first, case-insensitive, exact tie-breaker.
+        assert_eq!(tree.toggle(0, Some(true)), Some((true, 6)));
+        assert!(tree.nodes[a_idx].sorted);
+        assert!(!tree.nodes[b_idx].sorted);
+        let visible_a: Vec<String> = tree.visible[1..7]
+            .iter()
+            .map(|&(n, _)| tree.nodes[n].name.clone())
+            .collect();
+        assert_eq!(
+            visible_a,
+            [
+                "sub",
+                "Alpha.txt",
+                "alpha.txt",
+                "zeta.txt",
+                "\u{00c4}pfel.txt",
+                "\u{00e4}pfel.txt",
+            ]
+        );
+
+        // Repeated collapse and expand keep the exact same order.
+        assert_eq!(tree.toggle(0, Some(false)), Some((false, 6)));
+        assert_eq!(tree.toggle(0, Some(true)), Some((true, 6)));
+        let visible_a_again: Vec<String> = tree.visible[1..7]
+            .iter()
+            .map(|&(n, _)| tree.nodes[n].name.clone())
+            .collect();
+        assert_eq!(visible_a_again, visible_a);
+    }
+
+    #[test]
+    fn slash_backslash_and_dot_segments_are_normalized() {
+        let tree = Entries::new(vec![
+            file("/./root\\./b.txt", 2),
+            file(".\\root//a.txt", 3),
+            file("./.", 10),
+        ]);
+        // Single top-level folder `root` auto-expands and sorts its children.
+        let names: Vec<&str> = tree
+            .visible
+            .iter()
+            .map(|&(n, _)| tree.nodes[n].name.as_str())
+            .collect();
+        assert_eq!(names, ["root", "a.txt", "b.txt"]);
+        assert_eq!(tree.nodes[0].size, 5);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_entries_new_100k_nested() {
+        use std::time::Instant;
+
+        let make = || {
+            (0..100_000)
+                .map(|i| {
+                    file(
+                        &format!(
+                            "root/dir_{:03}/sub_{:02}/file_{i:06}.bin",
+                            i / 1000,
+                            (i / 10) % 100
+                        ),
+                        1,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let iters = 5;
+        let mut total = std::time::Duration::ZERO;
+        for _ in 0..iters {
+            let entries = make();
+            let start = Instant::now();
+            let tree = Entries::new(entries);
+            total += start.elapsed();
+            assert!(!tree.visible.is_empty());
+        }
+        println!("bench_entries_new_100k_nested: {:?}/op", total / iters);
     }
 
     #[test]

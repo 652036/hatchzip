@@ -243,6 +243,13 @@ pub trait Format: Send + Sync {
     fn prove_password(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Runs any deferred writable-open validation (such as ZIP local header
+    /// overlap checks) when promoting a read-only open for extraction. Returns
+    /// an updated `tail_start` if it changed.
+    fn prepare_writable(&self) -> Result<Option<u64>> {
+        Ok(None)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -309,13 +316,14 @@ pub fn open(
     storage: &Arc<Storage>,
     resume: Option<(&str, Arc<Tail>, Option<&Resume>)>,
     password: Option<&str>,
+    writable: bool,
 ) -> Result<Opened> {
     let (name, tail, point) = match resume {
         Some((name, tail, point)) => (name.to_string(), Some(tail), point),
         None => (sniff(storage)?.to_string(), None, None),
     };
     match name.as_str() {
-        "zip" => zip::open(storage, tail, password),
+        "zip" => zip::open(storage, tail, password, writable),
         zip::SPLIT => zip::open_split(storage, tail, password),
         "7z" => sevenz::open(storage, tail, password),
         "tar" => tar::open(storage, tail),
