@@ -659,26 +659,41 @@ fn list(archive: &Path, secret: Secret) -> Result<u8> {
         State::Fresh(job, _) | State::Resume(job, _) => job,
         State::Orphan(_) => bail!("no entries remain in this archive"),
     };
-    println!("{BOLD}{:>10}  Name{BOLD:#}", "Size");
-    for item in job.units.iter().rev().flat_map(|u| &u.items) {
-        let path = item.path.display();
-        match &item.kind {
-            Kind::Dir => println!("{:>10}  {path}/", ""),
-            Kind::File => println!("{:>10}  {path}", human(item.size)),
-            Kind::Symlink => println!("{:>10}  {path} {DIM}(symlink){DIM:#}", ""),
-            Kind::HardLink(t) => {
-                println!("{:>10}  {path} {DIM}(link to {}){DIM:#}", "", t.display())
+    let stdout = anstream::stdout();
+    let mut out = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
+    let write_all = (|| -> io::Result<()> {
+        writeln!(out, "{BOLD}{:>10}  Name{BOLD:#}", "Size")?;
+        for item in job.units.iter().rev().flat_map(|u| &u.items) {
+            let path = item.path.display();
+            match &item.kind {
+                Kind::Dir => writeln!(out, "{:>10}  {path}/", "")?,
+                Kind::File => writeln!(out, "{:>10}  {path}", human(item.size))?,
+                Kind::Symlink => writeln!(out, "{:>10}  {path} {DIM}(symlink){DIM:#}", "")?,
+                Kind::HardLink(t) => writeln!(
+                    out,
+                    "{:>10}  {path} {DIM}(link to {}){DIM:#}",
+                    "",
+                    t.display()
+                )?,
             }
         }
+        if !QUIET.load(Ordering::Relaxed) {
+            writeln!(
+                out,
+                "{DIM}{}, {} uncompressed, {} {} archive{DIM:#}",
+                entries(job.item_count()),
+                human(job.remaining_size()),
+                human(job.storage.original_len()),
+                job.format_name
+            )?;
+        }
+        out.flush()
+    })();
+    match write_all {
+        Ok(()) => Ok(0),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(0),
+        Err(e) => Err(e.into()),
     }
-    say!(
-        "{DIM}{}, {} uncompressed, {} {} archive{DIM:#}",
-        entries(job.item_count()),
-        human(job.remaining_size()),
-        human(job.storage.original_len()),
-        job.format_name
-    );
-    Ok(0)
 }
 
 fn list_json_all(archives: &[PathBuf], secret: Secret) -> Result<u8> {
@@ -744,12 +759,20 @@ fn list_json_all(archives: &[PathBuf], secret: Secret) -> Result<u8> {
     }
 
     let stdout = io::stdout();
-    let mut output = stdout.lock();
+    let mut output = io::BufWriter::with_capacity(64 * 1024, stdout.lock());
 
-    serde_json::to_writer(&mut output, &json::JsonDocument::new(results))?;
-    writeln!(output)?;
-
-    Ok(first_code)
+    if let Err(e) = serde_json::to_writer(&mut output, &json::JsonDocument::new(results)) {
+        if e.io_error_kind() == Some(io::ErrorKind::BrokenPipe) {
+            return Ok(first_code);
+        }
+        return Err(e.into());
+    }
+    let finish = writeln!(output).and_then(|()| output.flush());
+    match finish {
+        Ok(()) => Ok(first_code),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(first_code),
+        Err(e) => Err(e.into()),
+    }
 }
 
 fn list_json_job(archive: &Path, job: Job, state: json::ArchiveState) -> json::ListArchive {

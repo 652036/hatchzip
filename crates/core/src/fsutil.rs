@@ -224,6 +224,83 @@ pub fn zip_time(dt: zip::DateTime) -> Option<SystemTime> {
     )
 }
 
+#[derive(Clone, Copy)]
+enum HourTime {
+    First {
+        minute: u8,
+        second: u8,
+        time: Option<SystemTime>,
+    },
+    Linear(SystemTime),
+    Fallback,
+}
+
+/// Memoizes local-time conversions for DOS ZIP timestamps by `(year, month,
+/// day, hour)` for the duration of one archive open.
+#[derive(Default)]
+pub struct ZipTimeCache {
+    hours: std::collections::HashMap<(u16, u8, u8, u8), HourTime>,
+}
+
+impl ZipTimeCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn convert(&mut self, dt: zip::DateTime) -> Option<SystemTime> {
+        let month = dt.month();
+        let day = dt.day();
+        if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+            return None;
+        }
+        let year = dt.year();
+        let hour = dt.hour();
+        let minute = dt.minute();
+        let second = dt.second();
+        if minute >= 60 || second >= 60 {
+            return zip_time(dt);
+        }
+        let key = (year, month, day, hour);
+        let offset = Duration::from_secs(u64::from(minute) * 60 + u64::from(second));
+        match self.hours.get(&key).copied() {
+            Some(HourTime::Linear(start)) => start.checked_add(offset),
+            Some(HourTime::Fallback) => zip_time(dt),
+            Some(HourTime::First {
+                minute: first_min,
+                second: first_sec,
+                time,
+            }) => {
+                if first_min == minute && first_sec == second {
+                    return time;
+                }
+                let start = platform::local_time(year, month, day, hour, 0, 0);
+                let end = platform::local_time(year, month, day, hour, 59, 59);
+                if let (Some(start), Some(end)) = (start, end)
+                    && end.duration_since(start).ok() == Some(Duration::from_secs(3599))
+                {
+                    self.hours.insert(key, HourTime::Linear(start));
+                    start.checked_add(offset)
+                } else {
+                    self.hours.insert(key, HourTime::Fallback);
+                    zip_time(dt)
+                }
+            }
+            None => {
+                let time = zip_time(dt);
+                self.hours.insert(
+                    key,
+                    HourTime::First {
+                        minute,
+                        second,
+                        time,
+                    },
+                );
+                time
+            }
+        }
+    }
+}
+
 /// Seconds from 1970, negative before it.
 pub fn epoch_secs(t: SystemTime) -> Option<i64> {
     match t.duration_since(UNIX_EPOCH) {
@@ -292,6 +369,50 @@ mod tests {
         let t = zip_time(dt).unwrap();
         let apart = t.duration_since(noon).or_else(|_| noon.duration_since(t));
         assert!(apart.unwrap() <= Duration::from_secs(14 * 3600));
+    }
+
+    #[test]
+    fn zip_time_cache_matches_zip_time() {
+        let mut cache = ZipTimeCache::new();
+        let valid = [
+            (2020, 1, 15, 12, 0, 0),
+            (2020, 1, 15, 12, 0, 0),
+            (2020, 1, 15, 12, 15, 30),
+            (2020, 1, 15, 12, 59, 58),
+            (2020, 6, 15, 12, 10, 20),
+            (2020, 6, 15, 12, 45, 50),
+            (2020, 3, 29, 2, 10, 0),
+            (2020, 3, 29, 2, 40, 0),
+            (2020, 10, 25, 2, 10, 0),
+            (2020, 10, 25, 2, 40, 0),
+        ];
+        for (y, mo, d, h, mi, s) in valid {
+            let dt = zip::DateTime::from_date_and_time(y, mo, d, h, mi, s).unwrap();
+            assert_eq!(
+                cache.convert(dt),
+                zip_time(dt),
+                "{y}-{mo:02}-{d:02} {h:02}:{mi:02}:{s:02}"
+            );
+        }
+        // Raw MS-DOS encodings for out-of-range fields (e.g. minute 60, second 60, month 0, day 0).
+        let raw_cases = [
+            // 2020-01-15 with minute=60 (60 << 5)
+            (0x502F, 12u16 << 11 | 60 << 5),
+            // 2020-01-15 with second=60 (30 in 2-second units)
+            (0x502F, 12u16 << 11 | 10 << 5 | 30),
+            // month=0
+            (0x500F, 12u16 << 11),
+            // day=0
+            (0x5020, 12u16 << 11),
+            // Feb 30 (invalid calendar day)
+            ((40u16 << 9) | (2 << 5) | 30, 12u16 << 11),
+            ((40u16 << 9) | (2 << 5) | 30, (12u16 << 11) | (5 << 5)),
+        ];
+        for (date, time) in raw_cases {
+            if let Ok(dt) = zip::DateTime::try_from_msdos(date, time) {
+                assert_eq!(cache.convert(dt), zip_time(dt), "raw {date:#x} {time:#x}");
+            }
+        }
     }
 
     #[test]

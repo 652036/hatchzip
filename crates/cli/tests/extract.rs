@@ -666,9 +666,23 @@ fn restores_the_ntfs_mtime() {
 fn reads_the_dos_time_in_the_local_zone() {
     let tmp = TempDir::new().unwrap();
     let mut w = ZipWriter::new(Cursor::new(Vec::new()));
-    for (name, month) in [("summer.txt", 6), ("winter.txt", 1)] {
-        let noon = zip::DateTime::from_date_and_time(2020, month, 15, 12, 0, 0).unwrap();
-        let opts = SimpleFileOptions::default().last_modified_time(noon);
+    let cases = [
+        // Multiple entries in the same summer hour (CEST = UTC+2)
+        ("summer-1.txt", (2020, 6, 15, 12, 0, 0), 1_592_215_200),
+        ("summer-2.txt", (2020, 6, 15, 12, 15, 30), 1_592_216_130),
+        ("summer-3.txt", (2020, 6, 15, 12, 59, 58), 1_592_218_798),
+        // Multiple entries in the same winter hour (CET = UTC+1)
+        ("winter-1.txt", (2020, 1, 15, 12, 0, 0), 1_579_086_000),
+        ("winter-2.txt", (2020, 1, 15, 12, 20, 10), 1_579_087_210),
+        ("winter-3.txt", (2020, 1, 15, 12, 45, 0), 1_579_088_700),
+        // Fall-back DST transition day (2020-10-25 in CET/CEST: 02:00-03:00 repeats)
+        ("dst-before.txt", (2020, 10, 25, 1, 30, 0), 1_603_582_200),
+        ("dst-after.txt", (2020, 10, 25, 3, 15, 0), 1_603_592_100),
+        ("dst-after-2.txt", (2020, 10, 25, 3, 45, 0), 1_603_593_900),
+    ];
+    for &(name, (y, mo, d, h, mi, s), _) in &cases {
+        let dt = zip::DateTime::from_date_and_time(y, mo, d, h, mi, s).unwrap();
+        let opts = SimpleFileOptions::default().last_modified_time(dt);
         w.start_file(name, opts).unwrap();
         w.write_all(b"a").unwrap();
     }
@@ -681,10 +695,7 @@ fn reads_the_dos_time_in_the_local_zone() {
         &out,
         &[("TZ", "CET-1CEST,M3.5.0,M10.5.0/3")],
     ));
-    for (name, utc) in [
-        ("summer.txt", 1_592_215_200), // 2020-06-15 10:00:00 UTC
-        ("winter.txt", 1_579_086_000), // 2020-01-15 11:00:00 UTC
-    ] {
+    for &(name, _, utc) in &cases {
         let mtime = fs::metadata(out.join(name)).unwrap().modified().unwrap();
         assert_eq!(
             mtime,

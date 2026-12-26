@@ -168,6 +168,7 @@ fn listing<R: Read + Seek>(
 ) -> Result<Opened> {
     let meta = zip.metadata();
     let mut units = Vec::with_capacity(meta.len());
+    let mut zip_time_cache = fsutil::ZipTimeCache::new();
     for index in 0..meta.len() {
         let e = meta.entry(index)?;
         let name = e.name().map(|n| n.into_owned()).unwrap_or_default();
@@ -215,7 +216,7 @@ fn listing<R: Read + Seek>(
                     .get(index)
                     .copied()
                     .flatten()
-                    .or_else(|| e.last_modified().and_then(fsutil::zip_time)),
+                    .or_else(|| e.last_modified().and_then(|dt| zip_time_cache.convert(dt))),
             }],
             encrypted: e.encrypted(),
         });
