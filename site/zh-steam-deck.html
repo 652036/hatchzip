@@ -83,9 +83,9 @@
 <section aria-labelledby="run">
 <h2 id="run">在桌面模式下运行 AppImage</h2>
 <ol>
-<li>切换到桌面模式：按 Steam 按钮，选择“电源”（Power），再选择<strong>切换至桌面</strong>（Switch to Desktop）。</li>
+<li>切换到桌面模式：按 Steam 按钮，选择“电源”（<span lang="en">Power</span>），再选择<strong>切换至桌面</strong>（<span lang="en">Switch to Desktop</span>）。</li>
 <li>从 <a href="https://github.com/xevrion/hatchzip/releases/latest">GitHub 上的最新版本</a>下载 <a href="https://github.com/xevrion/hatchzip/releases/latest/download/HatchZip-x86_64.AppImage"><code>HatchZip-x86_64.AppImage</code></a>。把它放在可以长期存放的位置，例如主文件夹中的某个文件夹。</li>
-<li>赋予它可执行权限：在 Dolphin 中右键单击该文件，选择<strong>属性</strong>（Properties），再选择<strong>权限</strong>（Permissions），勾选<strong>可执行</strong>（Is executable）。或者在 Konsole 中运行：<code>chmod +x HatchZip-x86_64.AppImage</code>。</li>
+<li>赋予它可执行权限：在 Dolphin 中右键单击该文件，选择<strong>属性</strong>（<span lang="en">Properties</span>），再选择<strong>权限</strong>（<span lang="en">Permissions</span>），勾选<strong>可执行</strong>（<span lang="en">Is executable</span>）。或者在 Konsole 中运行：<code>chmod +x HatchZip-x86_64.AppImage</code>。</li>
 <li>打开它，选择<strong>打开压缩包…</strong>（或<strong>文件 &gt; 打开…</strong>），选中压缩包，然后选择<strong>解压</strong>。HatchZip 会在改动任何内容之前显示文件是否放得下。</li>
 </ol>
 <p>它不会向系统中安装任何东西，这在 SteamOS 上很重要，因为系统更新会替换只读的系统文件。AppImage 放在你的主文件夹中，系统更新不会动它。</p>
@@ -103,7 +103,7 @@
 <tr><th scope="col">文件系统</th><th scope="col">可用的功能</th></tr>
 </thead>
 <tbody>
-<tr><th scope="row">ext4（内置存储，以及用 Deck 自带的“格式化 SD 卡”（Format SD Card）设置格式化的卡）</th><td data-label="可用的功能">全部可用：每一批解压后都会缩短压缩包，并且可以释放文件部分空间（hole punching），所以压缩的 tar 包和大的单个文件也会在解压过程中被释放。</td></tr>
+<tr><th scope="row">ext4（内置存储，以及用 Deck 自带的“格式化 SD 卡”（<span lang="en">Format SD Card</span>）设置格式化的卡）</th><td data-label="可用的功能">全部可用：每一批解压后都会缩短压缩包，并且可以释放文件部分空间（hole punching），所以压缩的 tar 包和大的单个文件也会在解压过程中被释放。</td></tr>
 <tr><th scope="row">exFAT（在电脑或相机上格式化的卡）</th><td data-label="可用的功能">缩短压缩包可用，所以 ZIP、7z、非固实 RAR 和普通 tar 能像在 ext4 上一样就地释放。释放文件部分空间不可用，所以 <code>.tar.gz</code>、<code>.tar.bz2</code> 或 <code>.tar.zst</code> 仍然可以解压和继续解压，但需要同时容纳压缩包和所有文件的空间；大的单个文件在写入过程中也不会被释放。空间计划会考虑这两点。</td></tr>
 <tr><th scope="row">FAT32</th><td data-label="可用的功能">与 exFAT 相同，而且 FAT32 无法存放任何 4 GiB 及以上的单个文件，而大型游戏往往有这样的文件。</td></tr>
 </tbody>

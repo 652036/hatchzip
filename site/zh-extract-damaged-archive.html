@@ -79,7 +79,7 @@
 <section aria-labelledby="others">
 <h2 id="others">unzip 和 7-Zip 会怎样处理损坏的文件？</h2>
 <p>它们照样以原名解压这个文件，能解多少算多少。测试压缩包 <code>backup.zip</code> 内含 12 个文本文件，每个 1,013,158 字节。第四个文件数据中间的 2,048 字节被随机字节覆盖。macOS 上 unzip 6.00 的输出如下：</p>
-<pre><code>$ unzip backup.zip
+<pre lang="en"><code>$ unzip backup.zip
 Archive:  backup.zip
    creating: docs
   inflating: docs/part01.txt
@@ -92,7 +92,7 @@ Archive:  backup.zip
   ...
   inflating: docs/part12.txt</code></pre>
 <p>7-Zip 26.05 的输出如下：</p>
-<pre><code>$ 7zz x backup.zip
+<pre lang="en"><code>$ 7zz x backup.zip
 ...
 ERROR: Data Error : docs/part04.txt
 
@@ -112,7 +112,7 @@ Sub items Errors: 1</code></pre>
 <section aria-labelledby="stop">
 <h2 id="stop">HatchZip 会怎样处理损坏的文件？</h2>
 <p>默认情况下，它会在损坏的文件处停下。HatchZip 就地解压：它从最后一个文件开始往前解压，每当压缩包中某一部分的文件安全写入后，就把这一部分删除。在一块 50 MB 的测试磁盘上，把预留空间提高到 36 MB，让它分成小批解压，输出如下：</p>
-<pre><code>$ hatchzip extract backup.zip --keep-free 36M -y
+<pre lang="en"><code>$ hatchzip extract backup.zip --keep-free 36M -y
 backup.zip  9.2 MB zip, 12.2 MB uncompressed in 13 entries
   available                    42.5 MB
   standard extraction needs    12.2 MB
@@ -134,7 +134,7 @@ The data of this entry did not decode. Progress is saved. Run the same command a
 <section aria-labelledby="restore">
 <h2 id="restore">怎样把剩下的部分变回普通压缩包？</h2>
 <p>对它运行 <code>hatchzip restore</code>。它会给压缩包剩下的部分加上新的索引，让 unzip、7-Zip 等工具能再次打开它：</p>
-<pre><code>$ hatchzip restore backup.zip
+<pre lang="en"><code>$ hatchzip restore backup.zip
 Archive restored. backup.zip is a standard zip archive again and contains the 5 entries not yet extracted.
 Extracted files remain in /Volumes/hzdamage/backup.
 
@@ -151,7 +151,7 @@ Archive:  backup.zip
   4052632                     5 files</code></pre>
 <ul>
 <li>它的退出状态为 0。这 5 个条目是 <code>docs</code> 文件夹和第 1 到第 4 个文件。压缩包增大了 317 字节，即新索引的大小。</li>
-<li>损坏的文件原封不动地留在压缩包中，所以 <code>7zz t backup.zip</code> 报告的“Data Error : docs/part04.txt”和之前一样。其他工具或以后的修复手段仍然可以尝试它。</li>
+<li>损坏的文件原封不动地留在压缩包中，所以 <code>7zz t backup.zip</code> 报告的“<span lang="en">Data Error : docs/part04.txt</span>”和之前一样。其他工具或以后的修复手段仍然可以尝试它。</li>
 <li>第 5 到第 12 个文件留在输出文件夹中。</li>
 </ul>
 <p>恢复只需要新索引那么大的空间。只有一种情况它会拒绝：一个大文件在解压时，它在压缩包中的那部分已经在身后被删除。这个文件的部分数据已经不在压缩包中，所以接下来只能用 <code>--skip-damaged</code>，或者一切保持原样。</p>
@@ -160,7 +160,7 @@ Archive:  backup.zip
 <section aria-labelledby="skip">
 <h2 id="skip">怎样解压除损坏文件之外的所有内容？</h2>
 <p>解压时加上 <code>--skip-damaged</code>。对同一个损坏压缩包的新副本，预留空间设为 5 MB：</p>
-<pre><code>$ hatchzip extract backup.zip --skip-damaged --keep-free 5M -y
+<pre lang="en"><code>$ hatchzip extract backup.zip --skip-damaged --keep-free 5M -y
 backup.zip  9.2 MB zip, 12.2 MB uncompressed in 13 entries
   available                    42.5 MB
   standard extraction needs    12.2 MB
@@ -185,7 +185,7 @@ Extraction complete except for the damaged entries: the others are in /Volumes/h
 <section aria-labelledby="salvage">
 <h2 id="salvage">如果下载中途停止了怎么办？</h2>
 <p>ZIP 把它的索引，即中央目录，放在文件的最末尾，所以提前停止的下载最先丢失的就是索引，尽管大多数文件都还在。测试用的是同一个 12 个文件的压缩包，只保留 9,240,519 字节中的前 6,500,000 字节，在第九个文件中间结束。unzip 找不到任何可以解压的内容：</p>
-<pre><code>$ unzip download.zip
+<pre lang="en"><code>$ unzip download.zip
 Archive:  download.zip
   End-of-central-directory signature not found.  Either this file is not
   a zipfile, or it constitutes one disk of a multi-part archive.  In the
@@ -194,7 +194,7 @@ Archive:  download.zip
 unzip:  cannot find zipfile directory in one of download.zip or
         download.zip.zip, and cannot find download.zip.ZIP, period.</code></pre>
 <p>它的退出状态为 9。7-Zip 从文件开头读起，解压出了找到的内容，退出状态为 2：</p>
-<pre><code>$ 7zz x download.zip
+<pre lang="en"><code>$ 7zz x download.zip
 ...
 Extracting archive: download.zip
 
@@ -219,7 +219,7 @@ Open Errors: 1
 
 Sub items Errors: 1</code></pre>
 <p>它完整写出了第 1 到第 8 个文件，而 <code>docs/part09.txt</code> 只有 1,013,158 字节中的 447,558 字节，同样使用原名。HatchZip 会拒绝这个文件，并提示使用 <code>--salvage</code>：</p>
-<pre><code>$ hatchzip extract download.zip -y
+<pre lang="en"><code>$ hatchzip extract download.zip -y
 error: this ZIP archive has no index HatchZip can read: it may be cut short, like a download that stopped early. `hatchzip extract --salvage` recovers the entries that are complete without modifying it: invalid Zip archive: Could not find EOCD
 
 $ hatchzip extract download.zip --salvage --keep-free 5M
@@ -272,7 +272,7 @@ The archive was not modified.</code></pre>
 <p class="note">核实于 2026-12-12。</p>
 <ul>
 <li>macOS 27.0 上的 <code>unzip</code> 手册页（UnZip 6.00）：退出状态 2 和 9。</li>
-<li>HatchZip 的 README（英文）：<a href="https://github.com/xevrion/hatchzip#damaged-entries">Damaged entries</a>、<a href="https://github.com/xevrion/hatchzip#salvage-a-cut-off-zip">Salvage a cut-off ZIP</a>、<a href="https://github.com/xevrion/hatchzip#stop-for-good">Stop for good</a> 和 <a href="https://github.com/xevrion/hatchzip#exit-status">Exit status</a>。</li>
+<li>HatchZip 的 README（英文）：<a href="https://github.com/xevrion/hatchzip#damaged-entries" lang="en">Damaged entries</a>、<a href="https://github.com/xevrion/hatchzip#salvage-a-cut-off-zip" lang="en">Salvage a cut-off ZIP</a>、<a href="https://github.com/xevrion/hatchzip#stop-for-good" lang="en">Stop for good</a> 和 <a href="https://github.com/xevrion/hatchzip#exit-status" lang="en">Exit status</a>。</li>
 <li>上文中的提示信息，来自在测试压缩包上运行 unzip 6.00、7-Zip 26.05 和 HatchZip，测试方法如上所述。</li>
 </ul>
 </section>
@@ -281,7 +281,7 @@ The archive was not modified.</code></pre>
 <h2 id="related">相关指南</h2>
 <ul>
 <li><a href="zh-space.html">解压需要多少空间？</a></li>
-<li><a href="zh-unzip-disk-full.html">Linux 和 macOS 上 unzip 提示“write error (disk full?)”：原因与解决方法</a></li>
+<li><a href="zh-unzip-disk-full.html">Linux 和 macOS 上 unzip 提示“<span lang="en">write error (disk full?)</span>”：原因与解决方法</a></li>
 <li><a href="zh-not-enough-space-to-extract.html">磁盘空间不足，无法解压 ZIP、RAR 或 7z：解决方法</a></li>
 <li><a href="zh.html#download">下载 HatchZip</a>，支持 Windows、macOS 和 Linux</li>
 </ul>
