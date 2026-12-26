@@ -408,7 +408,6 @@ fn extract(
             send,
         )?,
     };
-    let mut precomputed_existing: Option<Vec<PathBuf>> = None;
     let (job, journal) = match opened {
         State::Orphan(mut journal) => {
             let warning = engine::finish_orphaned(&mut journal, &paths)?;
@@ -456,13 +455,11 @@ fn extract(
                 );
             }
             let found = session::existing(&job, &out)?;
-            let mut prompted = false;
             let choices = if found.is_empty() {
                 None
             } else {
                 match existing {
                     Existing::Ask => {
-                        prompted = true;
                         let Some(c) = replace(&found, &out, !keep_archive) else {
                             // Closing the prompt is how to change one's mind; the
                             // window has its own translated sentence for it.
@@ -477,7 +474,7 @@ fn extract(
                     }
                     Existing::Replace => Some(hatchzip_core::replace::Choices::default()),
                     Existing::Skip => Some(hatchzip_core::replace::Choices {
-                        keep: found.clone(),
+                        keep: found,
                         both: Vec::new(),
                     }),
                 }
@@ -506,18 +503,7 @@ fn extract(
                     return Ok(());
                 }
             }
-            let precomputed = (!prompted).then_some(found.as_slice());
-            let journal = session::begin_with_existing(
-                &job,
-                &paths,
-                out,
-                keep_archive,
-                choices.as_ref(),
-                precomputed,
-            )?;
-            if !prompted {
-                precomputed_existing = Some(found);
-            }
+            let journal = session::begin(&job, &paths, out, keep_archive, choices.as_ref())?;
             (job, journal)
         }
     };
@@ -567,7 +553,6 @@ fn extract(
             on_commit: Box::new(move |len| c2.archive.store(len, Ordering::Relaxed)),
         },
         keep_free,
-        existing: precomputed_existing,
     };
     match run.execute()? {
         Outcome::Finished(warning) => {

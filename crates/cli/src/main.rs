@@ -1224,7 +1224,6 @@ fn extract(
     }
     let (state, paths) = open(archive, output, opts.only.as_deref(), true, secret)?;
     let mut kept: Vec<PathBuf> = Vec::new();
-    let mut precomputed_existing: Option<Vec<PathBuf>> = None;
     let (job, journal) = match state {
         State::Orphan(mut journal) => {
             if let Some(warning) = engine::finish_orphaned(&mut journal, &paths)? {
@@ -1320,25 +1319,19 @@ fn extract(
             }
             // Nothing is removed when the archive is kept, so there is
             // nothing to confirm.
-            let prompted = !opts.yes && !opts.keep;
-            if prompted {
+            if !opts.yes && !opts.keep {
                 confirm(&display_name(&job), &out)?;
             }
             let choices = hatchzip_core::replace::Choices {
                 keep: if opts.skip_existing {
-                    found.clone()
+                    found
                 } else {
                     Vec::new()
                 },
                 both: Vec::new(),
             };
             let replace = (opts.replace || opts.skip_existing).then_some(&choices);
-            let precomputed = (!prompted).then_some(found.as_slice());
-            let journal =
-                session::begin_with_existing(&job, &paths, out, opts.keep, replace, precomputed)?;
-            if !prompted {
-                precomputed_existing = Some(found);
-            }
+            let journal = session::begin(&job, &paths, out, opts.keep, replace)?;
             (job, journal)
         }
     };
@@ -1373,7 +1366,6 @@ fn extract(
             on_commit: Box::new(move |len| b2.set_message(format!("archive: {}", human(len)))),
         },
         keep_free,
-        existing: precomputed_existing,
     };
     let outcome = run.execute();
     bar.finish_and_clear();
