@@ -1011,10 +1011,11 @@ pub fn begin(
     }
     // A choice for a file that has gone since it was made has nothing to
     // keep.
+    let found_set: HashSet<&Path> = found.iter().map(PathBuf::as_path).collect();
     let only_found = |paths: &[PathBuf]| -> Vec<PathBuf> {
         paths
             .iter()
-            .filter(|p| found.contains(p))
+            .filter(|p| found_set.contains(p.as_path()))
             .cloned()
             .collect()
     };

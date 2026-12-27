@@ -52,8 +52,8 @@ const MAX_DICT: u32 = 1 << 30;
 
 const CRC64_POLY: u64 = 0xC96C_5795_D787_0F42;
 
-const fn make_crc64_table() -> [u64; 256] {
-    let mut table = [0; 256];
+const fn make_crc64_tables() -> [[u64; 256]; 8] {
+    let mut tables = [[0u64; 256]; 8];
     let mut i = 0;
     while i < 256 {
         let mut crc = i as u64;
@@ -66,13 +66,23 @@ const fn make_crc64_table() -> [u64; 256] {
             };
             j += 1;
         }
-        table[i] = crc;
+        tables[0][i] = crc;
         i += 1;
     }
-    table
+    let mut t = 1;
+    while t < 8 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
-const CRC64_TABLE: [u64; 256] = make_crc64_table();
+const CRC64_TABLES: [[u64; 256]; 8] = make_crc64_tables();
 
 /// CRC-64/XZ, what most xz archives check their blocks with. lzma-rust2
 /// keeps its own private.
@@ -87,10 +97,27 @@ impl Crc64 {
     }
 
     fn update(&mut self, data: &[u8]) {
-        for &byte in data {
-            let index = ((self.state ^ u64::from(byte)) & 0xFF) as usize;
-            self.state = (self.state >> 8) ^ CRC64_TABLE[index];
+        let mut crc = self.state;
+        let chunks = data.chunks_exact(8);
+        let remainder = chunks.remainder();
+        for chunk in chunks {
+            let word = u64::from_le_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]) ^ crc;
+            crc = CRC64_TABLES[7][(word & 0xFF) as usize]
+                ^ CRC64_TABLES[6][((word >> 8) & 0xFF) as usize]
+                ^ CRC64_TABLES[5][((word >> 16) & 0xFF) as usize]
+                ^ CRC64_TABLES[4][((word >> 24) & 0xFF) as usize]
+                ^ CRC64_TABLES[3][((word >> 32) & 0xFF) as usize]
+                ^ CRC64_TABLES[2][((word >> 40) & 0xFF) as usize]
+                ^ CRC64_TABLES[1][((word >> 48) & 0xFF) as usize]
+                ^ CRC64_TABLES[0][(word >> 56) as usize];
         }
+        for &byte in remainder {
+            let index = ((crc ^ u64::from(byte)) & 0xFF) as usize;
+            crc = (crc >> 8) ^ CRC64_TABLES[0][index];
+        }
+        self.state = crc;
     }
 
     fn finalize(self) -> u64 {
@@ -999,6 +1026,51 @@ mod tests {
         let mut crc = Crc64::new();
         crc.update(b"123456789");
         assert_eq!(crc.finalize(), 0x995D_C9BB_DF19_39FA);
+    }
+
+    #[test]
+    fn crc64_slicing_by_8_matches_bytewise_reference() {
+        fn reference(data: &[u8]) -> u64 {
+            let mut state = u64::MAX;
+            for &byte in data {
+                let idx = ((state ^ u64::from(byte)) & 0xFF) as usize;
+                state = (state >> 8) ^ CRC64_TABLES[0][idx];
+            }
+            state ^ u64::MAX
+        }
+
+        let buf: Vec<u8> = (0..1024usize)
+            .map(|i| ((i.wrapping_mul(131)) ^ (i >> 3)) as u8)
+            .collect();
+
+        for len in [0, 1, 7, 8, 9, 15, 16, 17, 63, 64, 65, 255, 1024] {
+            let mut crc = Crc64::new();
+            crc.update(&buf[..len]);
+            assert_eq!(crc.finalize(), reference(&buf[..len]), "len={len}");
+        }
+
+        // Unaligned slices and split updates across arbitrary boundaries.
+        for offset in 0..8 {
+            let slice = &buf[offset..offset + 257];
+            let mut single = Crc64::new();
+            single.update(slice);
+            assert_eq!(single.finalize(), reference(slice), "offset={offset}");
+
+            let mut split = Crc64::new();
+            let mut pos = 0;
+            for step in [1, 3, 8, 5, 13, 16, 7, 64, 200] {
+                if pos >= slice.len() {
+                    break;
+                }
+                let end = (pos + step).min(slice.len());
+                split.update(&slice[pos..end]);
+                pos = end;
+            }
+            if pos < slice.len() {
+                split.update(&slice[pos..]);
+            }
+            assert_eq!(split.finalize(), reference(slice), "split offset={offset}");
+        }
     }
 
     #[test]
