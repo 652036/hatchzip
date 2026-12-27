@@ -7,7 +7,7 @@ mod common;
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::Once;
+use std::sync::{Mutex, MutexGuard, Once};
 
 use common::*;
 use hatchzip_core::session::{self, Output, State};
@@ -16,11 +16,16 @@ use tempfile::TempDir;
 /// The records go where the binary's runs put theirs, so a run begun here
 /// resumes from the command line. Every test calls this before anything
 /// else, so no thread reads the environment while it changes.
-fn isolate() {
+fn isolate() -> MutexGuard<'static, ()> {
+    // Both tests start a CLI process. Between fork and exec it can briefly
+    // hold the other test's archive lock across a close and immediate reopen.
+    static RUN: Mutex<()> = Mutex::new(());
+    let guard = RUN.lock().unwrap_or_else(|err| err.into_inner());
     static ONCE: Once = Once::new();
     // SAFETY: see above; the tests of this file only start their work once
     // this has returned.
     ONCE.call_once(|| unsafe { std::env::set_var("HATCHZIP_STATE_DIR", state_dir()) });
+    guard
 }
 
 fn files() -> Files {
@@ -49,7 +54,7 @@ fn journal_paths(primary: &Path) -> hatchzip_core::journal::Paths {
 /// the file already in that folder. Nothing on this computer recorded it.
 #[test]
 fn a_planted_journal_for_the_computed_folder_is_refused() {
-    isolate();
+    let _guard = isolate();
     let tmp = TempDir::new().unwrap();
     let archive = tar_of(tmp.path(), "game.tar", &files());
     let (primary, _) = session::locate(&archive).unwrap();
@@ -106,7 +111,7 @@ fn a_planted_journal_for_the_computed_folder_is_refused() {
 /// the main window, and finishes.
 #[test]
 fn an_interrupted_extract_to_folder_run_resumes() {
-    isolate();
+    let _guard = isolate();
     for settings_folder in [false, true] {
         let tmp = TempDir::new().unwrap();
         let archive = tar_of(tmp.path(), "game.tar", &files());

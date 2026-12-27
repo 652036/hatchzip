@@ -11,6 +11,8 @@ The HatchZip website: static pages, no build step. The only scripts are Cloudfla
 | `verify.html` | Verify your download: what HatchZip does, checksums, provenance, and the release file table |
 | `update-verify.py` | Regenerates the release file table in `verify.html` |
 | `not-enough-space-to-extract.html`, `winrar-not-enough-space.html`, `7zip-not-enough-space.html` | Guides for people whose extraction ran out of disk space |
+| `zh.html`, `zh-not-enough-space-to-extract.html`, `zh-winrar-not-enough-space.html`, `zh-7zip-not-enough-space.html` | Simplified Chinese home page and troubleshooting guides |
+| `check-lang.py` | Checks localized `zh*.html` pages for unmarked multi-word English phrases (WCAG 2.2 SC 3.1.2) |
 | `indexnow.py`, `4114b1f4eb288ada55a869db5d3b852f.txt` | Submits the sitemap's URLs to IndexNow; the key file proves the site is ours |
 | `style.css` | All styles, light and dark |
 | `404.html` | Page shown for unknown addresses |
@@ -25,6 +27,18 @@ python3 -m http.server 8000 --bind 127.0.0.1 --directory site
 ```
 
 Then open http://127.0.0.1:8000. The 404 page is not served for unknown paths by this server; open `/404.html` directly.
+
+## Localized pages
+
+Localized pages (`site/zh*.html`, `<html lang="zh-Hans">`) follow WCAG 2.2 SC 3.1.2 (Language of Parts): wrap embedded English error messages, UI labels, CLI output, and English reference titles with `lang="en"` (`<span lang="en">`, `<a lang="en">`, or `<pre lang="en">`), keeping Chinese suffixes such as `（英文）` outside `lang="en"`. Proper names (`HatchZip`, `Windows`, `7-Zip`, `WinRAR`, `Microsoft`, `GitHub`), technical identifiers (`FAT32`, `exFAT`, `NTFS`, `TMP`, `TEMP`, `STATUS_DISK_FULL`), and file/command tokens (`PanelDrag.cpp`, `WinRAR.exe`, `hatchzip check`) are exempt and left unmarked.
+
+Before committing changes to localized pages, run:
+
+```sh
+python3 site/check-lang.py
+```
+
+It exits with status 0 when clean and reports `file:line` for any unmarked multi-word English phrase.
 
 ## Before going live
 
