@@ -1367,11 +1367,8 @@ mod tests {
 
     #[test]
     fn promote_for_extract_with_selection_preserves_full_archive_case_clashes() {
-        let dir =
-            std::env::temp_dir().join(format!("hatchzip-promote-clash-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join("clashes.zip");
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("clashes.zip");
         {
             let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             let opts = zip::write::SimpleFileOptions::default();
@@ -1387,12 +1384,12 @@ mod tests {
         }
         let (primary, paths) = locate(&archive).unwrap();
         let job = Job::open(&primary, false, None, Default::default()).unwrap();
-        let selected = [PathBuf::from("docs/Readme.txt")];
+        let selected = [PathBuf::from("docs").join("Readme.txt")];
         let (job, _out) = promote_for_extract(
             job,
             &primary,
             &paths,
-            Output::Named(dir.join("out")),
+            Output::Named(dir.path().join("out")),
             Some(&selected),
         )
         .unwrap()
@@ -1401,15 +1398,12 @@ mod tests {
         // `docs/readme.txt` was filtered out by `select`, so clashes must
         // have been computed against the full archive before filtering.
         assert_eq!(job.case_clash_met_in(), vec![PathBuf::from("docs")]);
-        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn pre_extraction_helpers_handle_empty_dirs_missing_ancestors_and_own_files() {
-        let dir = std::env::temp_dir().join(format!("hatchzip-pre-extract-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        let archive = dir.join("bundle.zip");
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("bundle.zip");
         {
             let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
             let opts = zip::write::SimpleFileOptions::default();
@@ -1422,7 +1416,7 @@ mod tests {
 
         let (primary, paths) = locate(&archive).unwrap();
         let reads = Arc::default();
-        let empty_out = dir.join("empty_out");
+        let empty_out = dir.path().join("empty_out");
         fs::create_dir(&empty_out).unwrap();
         let State::Fresh(job, out) = open(
             &primary,
@@ -1446,7 +1440,7 @@ mod tests {
 
         // Extracting into the archive's own folder where the archive name
         // collides with an entry is still detected by check_own_files.
-        let collide = dir.join("collide.zip");
+        let collide = dir.path().join("collide.zip");
         {
             let mut w = zip::ZipWriter::new(fs::File::create(&collide).unwrap());
             let opts = zip::write::SimpleFileOptions::default();
@@ -1458,7 +1452,7 @@ mod tests {
         let State::Fresh(job2, out2) = open(
             &p2,
             &paths2,
-            Output::Named(dir.clone()),
+            Output::Named(dir.path().to_path_buf()),
             None,
             false,
             None,
@@ -1471,11 +1465,9 @@ mod tests {
 
         // Existing ancestor `a` with missing `a/b` still detects a file
         // blocking a folder when placed at `a`.
-        let blocked_out = dir.join("blocked_out");
+        let blocked_out = dir.path().join("blocked_out");
         fs::create_dir(&blocked_out).unwrap();
         fs::write(blocked_out.join("a"), b"file").unwrap();
         assert!(check_collisions(&job, &blocked_out).is_err());
-
-        fs::remove_dir_all(&dir).unwrap();
     }
 }

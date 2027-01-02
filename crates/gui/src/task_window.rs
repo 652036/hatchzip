@@ -346,13 +346,12 @@ mod tests {
 
         // Non-existent path proves nested_job does not call session::locate
         // or perform filesystem I/O on the UI thread.
-        let path = Path::new("/nonexistent/hatchzip-ui-test/game.7z.001");
+        let base = PathBuf::from("nonexistent").join("hatchzip-ui-test");
+        let path = base.join("game.7z.001");
+        let expected_out = base.join("game");
         let written: Arc<HashSet<PathBuf>> = Arc::default();
-        let (task, request) = nested_job(path, written, true, 1024, false);
-        assert_eq!(
-            task.output,
-            Some(PathBuf::from("/nonexistent/hatchzip-ui-test/game"))
-        );
+        let (task, request) = nested_job(&path, written, true, 1024, false);
+        assert_eq!(task.output, Some(expected_out.clone()));
         assert!(task.keeps_archive());
         match request {
             Request::Extract {
@@ -364,10 +363,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(archive, path);
-                assert_eq!(
-                    output,
-                    Output::Computed(PathBuf::from("/nonexistent/hatchzip-ui-test/game"))
-                );
+                assert_eq!(output, Output::Computed(expected_out));
                 assert!(keep_archive);
                 assert_eq!(keep_free, 1024);
                 assert!(nested.is_some());

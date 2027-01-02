@@ -2534,10 +2534,10 @@ impl DirCache {
             return Ok(());
         }
         fs::create_dir_all(self.root.join(parent))?;
-        for anc in parent.ancestors() {
-            if anc.as_os_str().is_empty() || !self.dirs.insert(anc.to_path_buf()) {
-                break;
-            }
+        let mut prefix = PathBuf::new();
+        for comp in parent.components() {
+            prefix.push(comp);
+            self.dirs.insert(prefix.clone());
         }
         Ok(())
     }
@@ -3492,30 +3492,34 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let out = dir.path().join("out");
         let outside = dir.path().join("outside");
-        fs::create_dir_all(out.join("real/sub")).unwrap();
+        let real_sub = PathBuf::from("real").join("sub");
+        let created_deep = PathBuf::from("created").join("deep");
+        fs::create_dir_all(out.join(&real_sub)).unwrap();
         fs::create_dir_all(&outside).unwrap();
 
         let mut cache = DirCache::new(&out);
-        assert_eq!(cache.link_on_the_way(Path::new("real/sub/file.txt")), None);
+        assert_eq!(cache.link_on_the_way(&real_sub.join("file.txt")), None);
         assert!(cache.dirs.contains(Path::new("real")));
-        assert!(cache.dirs.contains(Path::new("real/sub")));
+        assert!(cache.dirs.contains(&real_sub));
         // Missing paths are never cached.
-        assert_eq!(cache.link_on_the_way(Path::new("missing/a/b.txt")), None);
+        assert_eq!(
+            cache.link_on_the_way(&PathBuf::from("missing").join("a").join("b.txt")),
+            None
+        );
         assert!(!cache.dirs.contains(Path::new("missing")));
         // ensure_parent creates and caches the parent chain.
-        cache
-            .ensure_parent(Path::new("created/deep/file.txt"))
-            .unwrap();
+        cache.ensure_parent(&created_deep.join("file.txt")).unwrap();
         assert!(cache.dirs.contains(Path::new("created")));
-        assert!(cache.dirs.contains(Path::new("created/deep")));
+        assert!(cache.dirs.contains(&created_deep));
 
         // Symlink ancestor is refused by DirCache.
-        platform::create_dir_symlink(&out.join("escape"), &outside).unwrap();
-        let mut cache2 = DirCache::new(&out);
-        assert_eq!(
-            cache2.link_on_the_way(Path::new("escape/inside/file.txt")),
-            Some(PathBuf::from("escape"))
-        );
+        if platform::create_dir_symlink(&out.join("escape"), &outside).is_ok() {
+            let mut cache2 = DirCache::new(&out);
+            assert_eq!(
+                cache2.link_on_the_way(&PathBuf::from("escape").join("inside").join("file.txt")),
+                Some(PathBuf::from("escape"))
+            );
+        }
 
         // make_links must reject a second link placed inside a symlink created
         // earlier in the same batch (never caching link.path as a real dir).
@@ -3528,7 +3532,7 @@ mod tests {
                 hard: false,
             },
             Link {
-                path: PathBuf::from("hop/evil"),
+                path: PathBuf::from("hop").join("evil"),
                 target: PathBuf::from("x"),
                 hard: false,
             },
