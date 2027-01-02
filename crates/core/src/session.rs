@@ -318,8 +318,11 @@ pub fn promote_for_extract(
     if job.format_name == crate::archive::SPLIT_ZIP {
         paths.check_stub()?;
     }
+    job.ensure_case_clashes();
     if let Some(given) = only {
         job.select(given)?;
+    } else {
+        job.prepare_in_place()?;
     }
     let output = resolve_output(primary, output)?;
     check_path_lengths(&job, &output)?;
@@ -441,23 +444,58 @@ fn refuse_linked_default(output: &Path) -> Result<()> {
 /// those files was put there by someone else, and following it would leave
 /// the output folder.
 pub(crate) fn check_no_links_on_the_way(job: &Job, out: &Path) -> Result<()> {
-    let mut checked = std::collections::HashSet::new();
+    if fsutil::dir_absent_or_empty(out) {
+        return Ok(());
+    }
+    let mut checked: HashSet<&Path> = HashSet::new();
+    let mut missing: HashSet<&Path> = HashSet::new();
+    let mut pending: Vec<&Path> = Vec::new();
     for item in job.units.iter().flat_map(|u| &u.items) {
+        pending.clear();
+        let mut under_missing = false;
         for parent in item
             .path
             .ancestors()
             .skip(1)
             .filter(|p| !p.as_os_str().is_empty())
         {
-            if !checked.insert(parent.to_path_buf()) {
+            if missing.contains(parent) {
+                under_missing = true;
                 break;
             }
-            if fs::symlink_metadata(out.join(parent)).is_ok_and(|m| m.is_symlink()) {
-                bail!(
-                    "{} is a link, and '{}' would be extracted through it. Nothing was modified",
-                    out.join(parent).display(),
-                    item.path.display()
-                );
+            if checked.contains(parent) {
+                break;
+            }
+            pending.push(parent);
+        }
+        if under_missing {
+            for parent in pending.drain(..) {
+                missing.insert(parent);
+                checked.insert(parent);
+            }
+            continue;
+        }
+        while let Some(parent) = pending.pop() {
+            match fs::symlink_metadata(out.join(parent)) {
+                Ok(m) if m.is_symlink() => {
+                    bail!(
+                        "{} is a link, and '{}' would be extracted through it. Nothing was modified",
+                        out.join(parent).display(),
+                        item.path.display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing.insert(parent);
+                    checked.insert(parent);
+                    for rest in pending.drain(..) {
+                        missing.insert(rest);
+                        checked.insert(rest);
+                    }
+                    break;
+                }
+                _ => {
+                    checked.insert(parent);
+                }
             }
         }
     }
@@ -577,12 +615,65 @@ pub fn open_encrypted_noting(
 /// file is first written under. That last one would be in the way of the
 /// file, or would be deleted as the run's own by a resume.
 fn check_collisions(job: &Job, out: &Path) -> Result<()> {
-    if !out.exists() {
+    if fsutil::dir_absent_or_empty(out) {
         return Ok(());
     }
     check_own_files(job, out)?;
-    let mut checked = std::collections::HashSet::new();
+    let mut checked: HashSet<&Path> = HashSet::new();
+    let mut missing: HashSet<&Path> = HashSet::new();
+    let mut pending: Vec<&Path> = Vec::new();
     for item in job.units.iter().flat_map(|u| &u.items) {
+        pending.clear();
+        let mut under_missing = false;
+        for parent in item
+            .path
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if missing.contains(parent) {
+                under_missing = true;
+                break;
+            }
+            if checked.contains(parent) {
+                break;
+            }
+            pending.push(parent);
+        }
+        if under_missing {
+            for parent in pending.drain(..) {
+                missing.insert(parent);
+                checked.insert(parent);
+            }
+            continue;
+        }
+        let mut parent_missing = false;
+        while let Some(parent) = pending.pop() {
+            match fs::symlink_metadata(out.join(parent)) {
+                Ok(meta) if !meta.is_dir() => {
+                    bail!(
+                        "{} is a file, but the archive requires a folder at that location",
+                        out.join(parent).display()
+                    );
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    missing.insert(parent);
+                    checked.insert(parent);
+                    for rest in pending.drain(..) {
+                        missing.insert(rest);
+                        checked.insert(rest);
+                    }
+                    parent_missing = true;
+                    break;
+                }
+                _ => {
+                    checked.insert(parent);
+                }
+            }
+        }
+        if parent_missing {
+            continue;
+        }
         let dest = out.join(&item.path);
         let part = crate::engine::part_path(&dest);
         if item.kind == crate::archive::Kind::File && fs::symlink_metadata(&part).is_ok() {
@@ -610,24 +701,6 @@ fn check_collisions(job: &Job, out: &Path) -> Result<()> {
                 );
             }
         }
-        for parent in item
-            .path
-            .ancestors()
-            .skip(1)
-            .filter(|p| !p.as_os_str().is_empty())
-        {
-            if !checked.insert(parent.to_path_buf()) {
-                break;
-            }
-            if let Ok(meta) = fs::symlink_metadata(out.join(parent))
-                && !meta.is_dir()
-            {
-                bail!(
-                    "{} is a file, but the archive requires a folder at that location",
-                    out.join(parent).display()
-                );
-            }
-        }
     }
     Ok(())
 }
@@ -643,22 +716,36 @@ fn check_own_files(job: &Job, out: &Path) -> Result<()> {
     let text = |p: &Path| p.to_string_lossy().to_lowercase();
     let folder = |p: &Path| {
         let dir = p.parent().filter(|d| !d.as_os_str().is_empty());
-        fs::canonicalize(dir.unwrap_or(Path::new(".")))
-            .ok()
-            .map(|d| text(&d))
+        fs::canonicalize(dir.unwrap_or(Path::new("."))).ok()
     };
     let lower = |p: &Path| p.file_name().map(|n| text(Path::new(n)));
     let Ok(out) = fs::canonicalize(out) else {
         return Ok(());
     };
+    let out_text = text(&out);
+    let inside_out = |dir: &Path| dir.ancestors().any(|a| text(a) == out_text);
     let primary = job.storage.primary();
-    let own_folder = folder(primary);
-    let side = lower(primary).map(|n| format!("{n}.hatchzip"));
-    let volumes: Vec<_> = job
+    let own_dir = folder(primary);
+    let volumes_raw: Vec<_> = job
         .storage
         .parts()
         .iter()
         .map(|p| (folder(&p.path), lower(&p.path)))
+        .collect();
+    // An entry can only land on an archive file or progress file when at least
+    // one volume folder sits at or inside `out`.
+    let any_inside = own_dir.as_deref().is_some_and(inside_out)
+        || volumes_raw
+            .iter()
+            .any(|(d, _)| d.as_deref().is_some_and(inside_out));
+    if !any_inside {
+        return Ok(());
+    }
+    let own_folder = own_dir.as_deref().map(text);
+    let side = lower(primary).map(|n| format!("{n}.hatchzip"));
+    let volumes: Vec<_> = volumes_raw
+        .into_iter()
+        .map(|(d, n)| (d.as_deref().map(text), n))
         .collect();
     for item in job.units.iter().flat_map(|u| &u.items) {
         let dest = out.join(&item.path);
@@ -906,6 +993,9 @@ pub fn plan(
     keep_archive: bool,
 ) -> Result<SpacePlan> {
     job.check_case(out)?;
+    if !resuming && !keep_archive {
+        job.prepare_in_place()?;
+    }
     check_destination(out, resuming)?;
     let reclaims = fsutil::same_filesystem(job.storage.primary(), out);
     let stale: u64 = job
@@ -999,6 +1089,8 @@ pub fn begin(
     } else if let Some(why) = job.in_place_refusal() {
         // Front ends say this earlier; this is the last line.
         bail!("{why}. It can be extracted while keeping the archive");
+    } else {
+        job.prepare_in_place()?;
     }
     crate::sfv::check_volumes(&job.storage)?;
     // Whatever the folder: a resume trusts the journal only when this
@@ -1270,6 +1362,120 @@ mod tests {
         assert_eq!(fs::read(&archive).unwrap(), before);
         assert!(keeps_archive(&journal, false).unwrap());
         assert!(keeps_archive(&journal, true).unwrap());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn promote_for_extract_with_selection_preserves_full_archive_case_clashes() {
+        let dir =
+            std::env::temp_dir().join(format!("hatchzip-promote-clash-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("clashes.zip");
+        {
+            let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            for (name, body) in [
+                ("docs/Readme.txt", b"upper".as_slice()),
+                ("docs/readme.txt", b"lower".as_slice()),
+                ("other/keep.txt", b"keep".as_slice()),
+            ] {
+                w.start_file(name, opts).unwrap();
+                w.write_all(body).unwrap();
+            }
+            w.finish().unwrap();
+        }
+        let (primary, paths) = locate(&archive).unwrap();
+        let job = Job::open(&primary, false, None, Default::default()).unwrap();
+        let selected = [PathBuf::from("docs/Readme.txt")];
+        let (job, _out) = promote_for_extract(
+            job,
+            &primary,
+            &paths,
+            Output::Named(dir.join("out")),
+            Some(&selected),
+        )
+        .unwrap()
+        .expect("fresh read-only job should promote cleanly");
+        // `docs/Readme.txt` is selected while its case-clash partner
+        // `docs/readme.txt` was filtered out by `select`, so clashes must
+        // have been computed against the full archive before filtering.
+        assert_eq!(job.case_clash_met_in(), vec![PathBuf::from("docs")]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn pre_extraction_helpers_handle_empty_dirs_missing_ancestors_and_own_files() {
+        let dir = std::env::temp_dir().join(format!("hatchzip-pre-extract-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("bundle.zip");
+        {
+            let mut w = zip::ZipWriter::new(fs::File::create(&archive).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("a/b/c/file.txt", opts).unwrap();
+            w.write_all(b"hello").unwrap();
+            w.start_file("a/b/d/other.txt", opts).unwrap();
+            w.write_all(b"world").unwrap();
+            w.finish().unwrap();
+        }
+
+        let (primary, paths) = locate(&archive).unwrap();
+        let reads = Arc::default();
+        let empty_out = dir.join("empty_out");
+        fs::create_dir(&empty_out).unwrap();
+        let State::Fresh(job, out) = open(
+            &primary,
+            &paths,
+            Output::Named(empty_out.clone()),
+            None,
+            false,
+            None,
+            &reads,
+        )
+        .unwrap() else {
+            panic!("expected fresh job");
+        };
+
+        // Absent/empty output takes the fast path cleanly.
+        assert!(check_collisions(&job, &out).is_ok());
+        assert!(check_no_links_on_the_way(&job, &out).is_ok());
+        assert!(check_own_files(&job, &out).is_ok());
+        assert!(crate::folders::of(&job.units, &out).is_empty());
+        assert!(crate::replace::found(&job, &out).is_empty());
+
+        // Extracting into the archive's own folder where the archive name
+        // collides with an entry is still detected by check_own_files.
+        let collide = dir.join("collide.zip");
+        {
+            let mut w = zip::ZipWriter::new(fs::File::create(&collide).unwrap());
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("collide.zip", opts).unwrap();
+            w.write_all(b"self").unwrap();
+            w.finish().unwrap();
+        }
+        let (p2, paths2) = locate(&collide).unwrap();
+        let State::Fresh(job2, out2) = open(
+            &p2,
+            &paths2,
+            Output::Named(dir.clone()),
+            None,
+            false,
+            None,
+            &reads,
+        )
+        .unwrap() else {
+            panic!("expected fresh job");
+        };
+        assert!(check_own_files(&job2, &out2).is_err());
+
+        // Existing ancestor `a` with missing `a/b` still detects a file
+        // blocking a folder when placed at `a`.
+        let blocked_out = dir.join("blocked_out");
+        fs::create_dir(&blocked_out).unwrap();
+        fs::write(blocked_out.join("a"), b"file").unwrap();
+        assert!(check_collisions(&job, &blocked_out).is_err());
+
         fs::remove_dir_all(&dir).unwrap();
     }
 }

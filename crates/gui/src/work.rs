@@ -384,7 +384,7 @@ fn extract(
     // "Extract here" opens for the folder named after the archive, the safe
     // choice, and moves next to the archive once its contents allow.
     let output = if here { Output::Default } else { output };
-    let kept: Vec<PathBuf>;
+    let kept: HashSet<PathBuf>;
     let mut resumed = false;
     // Try to take the shared job without blocking: if a concurrent Test or
     // space-plan thread holds the lock, fall back to a fresh open instead of
@@ -517,7 +517,9 @@ fn extract(
         job.units
             .iter()
             .flat_map(|u| &u.items)
-            .filter(|i| i.kind == Kind::File)
+            .filter(|i| {
+                i.kind == Kind::File && hatchzip_core::archive::may_be_nested_candidate(&i.path)
+            })
             .map(|i| i.path.clone())
             .collect()
     };
@@ -557,27 +559,39 @@ fn extract(
     match run.execute()? {
         Outcome::Finished(warning) => {
             counters.archive.store(0, Ordering::Relaxed);
-            let parent_primary = session::locate(archive).ok().map(|(p, _)| p);
-            let written: HashSet<PathBuf> = candidates
-                .iter()
-                .filter(|path| !kept.contains(*path))
-                .filter_map(|path| std::path::absolute(output.join(path)).ok())
-                .collect();
-            let mut seen = HashSet::new();
-            let nested: Vec<PathBuf> = candidates
-                .into_iter()
-                .filter(|path| !kept.contains(path))
-                .filter_map(|path| {
-                    // A split set is one archive, named by its first volume,
-                    // and only when the run wrote all of it; the parent
-                    // archive is never offered back.
-                    let primary = session::nested_offer(&output.join(path), &written)?;
-                    if parent_primary.as_ref() == Some(&primary) || !seen.insert(primary.clone()) {
-                        return None;
-                    }
-                    Some(primary)
-                })
-                .collect();
+            let (nested, written) = if candidates.is_empty() {
+                (Vec::new(), Arc::default())
+            } else {
+                let parent_primary = session::locate(archive).ok().map(|(p, _)| p);
+                let written_ordered: Vec<PathBuf> = candidates
+                    .into_iter()
+                    .filter(|path| !kept.contains(path))
+                    .filter_map(|path| std::path::absolute(output.join(path)).ok())
+                    .collect();
+                let written: HashSet<PathBuf> = written_ordered.iter().cloned().collect();
+                let mut seen = HashSet::new();
+                let nested: Vec<PathBuf> = written_ordered
+                    .into_iter()
+                    .filter_map(|path| {
+                        // A split set is one archive, named by its first volume,
+                        // and only when the run wrote all of it; the parent
+                        // archive is never offered back.
+                        let primary = session::nested_offer(&path, &written)?;
+                        if parent_primary.as_ref() == Some(&primary)
+                            || !seen.insert(primary.clone())
+                        {
+                            return None;
+                        }
+                        Some(primary)
+                    })
+                    .collect();
+                let written = if nested.is_empty() {
+                    Arc::default()
+                } else {
+                    Arc::new(written)
+                };
+                (nested, written)
+            };
             send(Update::Extracted {
                 output,
                 keep,
@@ -585,7 +599,7 @@ fn extract(
                 warning,
                 nested_partial: resumed && !nested.is_empty(),
                 nested,
-                written: Arc::new(written),
+                written,
             });
         }
         Outcome::Paused => send(Update::Paused),
@@ -2246,5 +2260,120 @@ mod tests {
             "Test should still reuse the open Job without reopening"
         );
         assert!(shared.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn extraction_without_nested_archives_sends_empty_written_set() {
+        let dir = tempfile::tempdir().unwrap();
+        let archive = zip_with(
+            dir.path(),
+            "plain.zip",
+            &[("a.txt", b"hello"), ("sub/b.txt", b"world")],
+        );
+        let out = dir.path().join("out");
+        let request = extract(&archive, Some(out), false);
+        let counters = Arc::new(Counters::default());
+        let seen = Mutex::new(Vec::new());
+        run(
+            &request,
+            &counters,
+            &|u| seen.lock().unwrap().push(u),
+            &mut |_| None,
+            &mut |_, _, _| panic!("nothing is replaced in a fresh folder"),
+        );
+        let (nested, written) = seen
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .find_map(|u| match u {
+                Update::Extracted {
+                    nested, written, ..
+                } => Some((nested, written)),
+                _ => None,
+            })
+            .expect("the extraction finished");
+        assert!(nested.is_empty());
+        assert!(
+            written.is_empty(),
+            "written set should stay empty when there are no nested offers"
+        );
+    }
+
+    #[test]
+    fn skip_existing_excludes_skipped_nested_archives_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let inner = inner_zip();
+        let archive = zip_with(
+            dir.path(),
+            "bundle.zip",
+            &[
+                ("b.zip", &inner),
+                ("a.zip", &inner),
+                ("skip.zip", &inner),
+                ("readme.txt", b"hi"),
+            ],
+        );
+        let out = dir.path().join("out");
+        std::fs::create_dir(&out).unwrap();
+        let person = person_zip();
+        std::fs::write(out.join("skip.zip"), &person).unwrap();
+
+        let request = extract(&archive, Some(out.clone()), false);
+        let counters = Arc::new(Counters::default());
+        let seen = Mutex::new(Vec::new());
+        run(
+            &request,
+            &counters,
+            &|u| seen.lock().unwrap().push(u),
+            &mut |_| None,
+            &mut |found, _, _| {
+                Some(hatchzip_core::replace::Choices {
+                    keep: found.to_vec(),
+                    ..Default::default()
+                })
+            },
+        );
+        let (nested, written) = seen
+            .into_inner()
+            .unwrap()
+            .into_iter()
+            .find_map(|u| match u {
+                Update::Extracted {
+                    nested, written, ..
+                } => Some((nested, written)),
+                _ => None,
+            })
+            .expect("the extraction finished");
+        assert_eq!(nested, [out.join("a.zip"), out.join("b.zip")]);
+        assert!(!written.contains(&out.join("skip.zip")));
+        assert!(written.contains(&out.join("a.zip")));
+        assert!(written.contains(&out.join("b.zip")));
+    }
+
+    #[test]
+    fn queued_nested_archive_deleted_before_worker_runs_fails_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("vanished.zip");
+        let mut written = HashSet::new();
+        written.insert(missing.clone());
+        let req = Request::Extract {
+            archive: missing.clone(),
+            output: Output::Computed(dir.path().join("vanished")),
+            only: None,
+            keep_archive: false,
+            keep_free: 0,
+            verify_first: false,
+            password: None,
+            here: false,
+            existing: Default::default(),
+            nested: Some(Arc::new(written)),
+            job: None,
+        };
+        let counters = Arc::new(Counters::default());
+        let updates = collect(&req, &counters);
+        assert!(
+            updates.iter().any(|u| u.starts_with("failed:")),
+            "deleted nested archive must fail cleanly on worker: {updates:?}"
+        );
     }
 }

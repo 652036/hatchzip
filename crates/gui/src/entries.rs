@@ -42,19 +42,6 @@ struct Node {
     children: Vec<usize>,
 }
 
-fn cmp_names(a: &str, b: &str) -> std::cmp::Ordering {
-    let ci = if a.is_ascii() && b.is_ascii() {
-        a.bytes()
-            .map(|c| c.to_ascii_lowercase())
-            .cmp(b.bytes().map(|c| c.to_ascii_lowercase()))
-    } else {
-        a.chars()
-            .flat_map(char::to_lowercase)
-            .cmp(b.chars().flat_map(char::to_lowercase))
-    };
-    ci.then_with(|| a.cmp(b))
-}
-
 /// What a drag out of the tree takes: each path with whether it is a
 /// folder, the size of it all, and whether it is the selection.
 pub type DragRows = (Vec<(String, bool)>, u64, bool);
@@ -150,17 +137,35 @@ impl Entries {
             return;
         }
         self.nodes[node].sorted = true;
-        if self.nodes[node].children.len() <= 1 {
+        let len = self.nodes[node].children.len();
+        if len <= 1 {
             return;
         }
         let mut children = std::mem::take(&mut self.nodes[node].children);
-        children.sort_by(|&a, &b| {
-            let na = &self.nodes[a];
-            let nb = &self.nodes[b];
-            (!na.dir)
-                .cmp(&(!nb.dir))
-                .then_with(|| cmp_names(&na.name, &nb.name))
+        let mut key_buf = Vec::new();
+        let mut keys: Vec<(bool, usize, usize, usize, usize)> = Vec::with_capacity(len);
+        let mut utf8 = [0u8; 4];
+        for (orig_pos, &child_idx) in children.iter().enumerate() {
+            let child = &self.nodes[child_idx];
+            let start = key_buf.len();
+            if child.name.is_ascii() {
+                key_buf.extend(child.name.bytes().map(|b| b.to_ascii_lowercase()));
+            } else {
+                for ch in child.name.chars().flat_map(char::to_lowercase) {
+                    key_buf.extend_from_slice(ch.encode_utf8(&mut utf8).as_bytes());
+                }
+            }
+            let end = key_buf.len();
+            keys.push((!child.dir, start, end, orig_pos, child_idx));
+        }
+        keys.sort_unstable_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| key_buf[a.1..a.2].cmp(&key_buf[b.1..b.2]))
+                .then_with(|| self.nodes[a.4].name.cmp(&self.nodes[b.4].name))
+                .then_with(|| a.3.cmp(&b.3))
         });
+        children.clear();
+        children.extend(keys.into_iter().map(|(_, _, _, _, idx)| idx));
         self.nodes[node].children = children;
     }
 
@@ -1014,6 +1019,96 @@ mod tests {
             mode2 / 20,
             mode3_nonempty / 20,
             mode3_empty / iters as u32,
+        );
+    }
+
+    #[test]
+    fn ensure_sorted_matches_char_to_lowercase_and_exact_tie_break() {
+        let mut entries = vec![
+            file("root/file_b.txt", 1),
+            file("root/File_a.txt", 1),
+            file("root/file_a.txt", 1),
+            file("root/İ.txt", 1),
+            file("root/i.txt", 1),
+            file("root/ß.txt", 1),
+            file("root/Σ.txt", 1),
+            file("root/σ.txt", 1),
+            file("root/ς.txt", 1),
+            file("root/Äpfel.txt", 1),
+            file("root/äpfel.txt", 1),
+            Entry {
+                path: "root/Zdir".into(),
+                size: 0,
+                kind: Kind::Dir,
+            },
+            Entry {
+                path: "root/adir".into(),
+                size: 0,
+                kind: Kind::Dir,
+            },
+            Entry {
+                path: "root/Adir".into(),
+                size: 0,
+                kind: Kind::Dir,
+            },
+        ];
+
+        // Build reference order using the original iterator-based comparator.
+        let mut expected: Vec<(bool, String)> = entries
+            .iter()
+            .map(|e| {
+                (
+                    e.kind == Kind::Dir,
+                    e.path.strip_prefix("root/").unwrap().to_string(),
+                )
+            })
+            .collect();
+        expected.sort_by(|(da, na), (db, nb)| {
+            db.cmp(da)
+                .then_with(|| {
+                    na.chars()
+                        .flat_map(char::to_lowercase)
+                        .cmp(nb.chars().flat_map(char::to_lowercase))
+                })
+                .then_with(|| na.cmp(nb))
+        });
+
+        let tree = Entries::new(std::mem::take(&mut entries));
+        let got: Vec<(bool, String)> = tree
+            .rows()
+            .into_iter()
+            .skip(1)
+            .map(|r| (r.dir, r.name.to_string()))
+            .collect();
+        assert_eq!(got, expected);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_entries_sort_100k_siblings() {
+        use std::time::Instant;
+
+        let make = || -> Vec<Entry> {
+            (0..100_000usize)
+                .map(|i| {
+                    let prefix = if i % 2 == 0 { "Asset" } else { "asset" };
+                    let suffix = (i.wrapping_mul(2654435761)) % 100_000;
+                    file(&format!("root/{prefix}_{suffix:05}_{i:05}.bin"), 1)
+                })
+                .collect()
+        };
+        let iters = 5;
+        let mut total = std::time::Duration::ZERO;
+        for _ in 0..iters {
+            let entries = make();
+            let start = Instant::now();
+            let tree = Entries::new(entries);
+            total += start.elapsed();
+            assert_eq!(tree.visible.len(), 100_001);
+        }
+        println!(
+            "bench_entries_sort_100k_siblings: {:?}/op",
+            total / iters as u32
         );
     }
 }

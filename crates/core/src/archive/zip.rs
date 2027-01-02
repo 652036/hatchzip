@@ -4,6 +4,7 @@ use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ::zip::extra_fields::{ExtendedTimestamp, Ntfs};
@@ -23,7 +24,12 @@ struct Zip {
     storage: Arc<Storage>,
     meta: Arc<ZipArchiveMetadata>,
     password: Option<String>,
+    cd_start: u64,
+    overlap_checked: AtomicBool,
 }
+
+const OVERLAP_ERR: &str = "entries in this archive overlap, which in-place extraction \
+                           cannot handle safely";
 
 /// Opens the archive. The zip crate defaults to scanning the whole file for
 /// a central directory header, which costs a full read of a multi-gigabyte
@@ -55,6 +61,7 @@ pub fn open(
     }
     let resuming = tail.clone();
     let mut zip = open_archive(move || storage.reader(tail.clone()))?;
+    let overlap_checked = resuming.is_some();
     let (tail_start, utc_mtimes) = match resuming {
         Some(t) => {
             let utc_mtimes = zip
@@ -68,7 +75,15 @@ pub fn open(
         }
         None => fresh_checks(&mut zip, storage.reader(None))?,
     };
-    listing("zip", storage, zip, tail_start, utc_mtimes, password)
+    listing(
+        "zip",
+        storage,
+        zip,
+        tail_start,
+        utc_mtimes,
+        password,
+        overlap_checked,
+    )
 }
 
 /// Refusals made before anything is touched, and where the tail starts:
@@ -78,23 +93,39 @@ fn fresh_checks<R: Read + Seek>(
     zip: &mut ZipArchive<R>,
     records: Reader,
 ) -> Result<(u64, Vec<Option<SystemTime>>)> {
-    if zip.has_overlapping_entries()? {
-        bail!(
-            "entries in this archive overlap, which in-place extraction \
-             cannot handle safely"
-        );
+    let cd_start = zip.central_directory_start();
+    let utc_mtimes = check_records(records, cd_start, zip.has_duplicate_names(), zip.len())?;
+    let meta = zip.metadata();
+    let len = meta.len();
+    if len == 0 {
+        return Ok((0, utc_mtimes));
     }
-    let utc_mtimes = check_records(
-        records,
-        zip.central_directory_start(),
-        zip.has_duplicate_names(),
-        zip.len(),
-    )?;
-    let mut end = 0;
-    for i in 0..zip.len() {
-        let f = zip.by_index_raw(i)?;
-        end = end.max(f.data_start().unwrap_or(f.header_start()) + f.compressed_size());
+    // Screen for overlaps in memory using central-directory bounds: every
+    // local header is at least 30 bytes, so `header_start + 30 + compressed`
+    // is a strict lower bound on where an entry's data ends. Exact
+    // local-header overlap verification runs in `Zip::prepare_in_place`.
+    let mut entries = Vec::with_capacity(len);
+    for i in 0..len {
+        let e = meta.entry(i)?;
+        entries.push((e.header_start(), e.compressed_size(), i));
     }
+    entries.sort_unstable_by_key(|&(start, _, _)| start);
+    for w in entries.windows(2) {
+        let (s0, c0, _) = w[0];
+        let (s1, _, _) = w[1];
+        if s0 == s1 || s0.saturating_add(30).saturating_add(c0) > s1 {
+            bail!("{OVERLAP_ERR}");
+        }
+    }
+    let &(last_start, last_comp, last_index) = entries.last().expect("len > 0");
+    if last_start.saturating_add(30).saturating_add(last_comp) > cd_start {
+        bail!("{OVERLAP_ERR}");
+    }
+    // In any non-overlapping ZIP, the entry with the highest `header_start`
+    // also has the highest data end, so resolving only that tail candidate
+    // gives the exact `tail_start` in O(1) local-header reads.
+    let f = zip.by_index_raw(last_index)?;
+    let end = f.data_start().unwrap_or(f.header_start()) + f.compressed_size();
     Ok((end, utc_mtimes))
 }
 
@@ -165,7 +196,9 @@ fn listing<R: Read + Seek>(
     tail_start: u64,
     utc_mtimes: Vec<Option<SystemTime>>,
     password: Option<&str>,
+    overlap_checked: bool,
 ) -> Result<Opened> {
+    let cd_start = zip.central_directory_start();
     let meta = zip.metadata();
     let mut units = Vec::with_capacity(meta.len());
     let mut zip_time_cache = fsutil::ZipTimeCache::new();
@@ -228,6 +261,8 @@ fn listing<R: Read + Seek>(
             storage: storage.clone(),
             meta,
             password: password.map(str::to_owned),
+            cd_start,
+            overlap_checked: AtomicBool::new(overlap_checked),
         }),
         units,
         tail_start,
@@ -302,6 +337,54 @@ impl Format for Zip {
             codec,
             crc: Some(e.crc32()),
         }))
+    }
+
+    fn prepare_in_place(&self) -> Result<()> {
+        if self.overlap_checked.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let len = self.meta.len();
+        if len == 0 {
+            self.overlap_checked.store(true, Ordering::Release);
+            return Ok(());
+        }
+        let mut entries = Vec::with_capacity(len);
+        for i in 0..len {
+            let e = self.meta.entry(i)?;
+            entries.push((e.header_start(), e.compressed_size()));
+        }
+        entries.sort_unstable_by_key(|&(start, _)| start);
+        let mut r = self.storage.reader(None);
+        let mut header = [0u8; 30];
+        let mut prev_end: Option<u64> = None;
+        for (start, compressed) in entries {
+            if prev_end.is_some_and(|pe| pe > start) {
+                bail!("{OVERLAP_ERR}");
+            }
+            r.seek(SeekFrom::Start(start))
+                .context("seeking to ZIP local header")?;
+            r.read_exact(&mut header)
+                .context("reading ZIP local header")?;
+            if u32_at(&header, 0) != Some(LOCAL) {
+                return Err(damaged("a ZIP entry's local header is missing or damaged"));
+            }
+            let name_len = u64::from(u16_at(&header, 26).unwrap_or(0));
+            let extra_len = u64::from(u16_at(&header, 28).unwrap_or(0));
+            let data_start = start
+                .checked_add(30)
+                .and_then(|d| d.checked_add(name_len))
+                .and_then(|d| d.checked_add(extra_len))
+                .ok_or_else(|| damaged("a ZIP entry's local header offset overflows"))?;
+            let data_end = data_start
+                .checked_add(compressed)
+                .ok_or_else(|| damaged("a ZIP entry's compressed size overflows"))?;
+            prev_end = Some(data_end);
+        }
+        if prev_end.is_some_and(|end| end > self.cd_start) {
+            bail!("{OVERLAP_ERR}");
+        }
+        self.overlap_checked.store(true, Ordering::Release);
+        Ok(())
     }
 }
 
@@ -1187,7 +1270,7 @@ pub fn open_split(
                 .and_then(extract_utc_mtime)
         })
         .collect();
-    listing(SPLIT, storage, zip, tail_start, utc_mtimes, password)
+    listing(SPLIT, storage, zip, tail_start, utc_mtimes, password, true)
 }
 
 /// [`rebuild_index`] for a native split ZIP. The records of the entries
@@ -1828,5 +1911,89 @@ mod tests {
         let err = refuse_lone_segment(&storage).unwrap_err();
         let _ = std::fs::remove_file(&path);
         assert!(format!("{err:#}").contains("split ZIP"), "{err:#}");
+    }
+
+    #[test]
+    fn fresh_open_local_header_reads_do_not_scale_with_entry_count() {
+        use ::zip::write::SimpleFileOptions;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let make_zip = |count: usize, name: &str| {
+            let path = dir.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            let mut w = ::zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            let payload = vec![b'a'; 1024];
+            for i in 0..count {
+                w.start_file(format!("dir/file_{i:04}.txt"), opts).unwrap();
+                w.write_all(&payload).unwrap();
+            }
+            w.finish().unwrap();
+            path
+        };
+
+        let p200 = make_zip(200, "many.zip");
+        let reads = Arc::new(storage::Reads::default());
+        let mut st = Storage::open(&p200, false).unwrap();
+        st.count_reads(reads.clone());
+        let st = Arc::new(st);
+        let opened = open(&st, None, None).unwrap();
+        assert_eq!(opened.units.len(), 200);
+        // Fresh open reads the end records (up to 64 KiB EOCD search window),
+        // central directory, and at most one local header (for tail_start),
+        // skipping the per-entry local header scan.
+        let bytes_read = reads.done.load(Ordering::Relaxed);
+        let cd_size = st.original_len() - opened.tail_start;
+        assert!(
+            bytes_read < cd_size * 2 + 80 * 1024,
+            "fresh open read too many bytes: {bytes_read} (cd_size={cd_size})"
+        );
+        // Deferred in-place check scans the local headers once and caches its result.
+        opened.format.prepare_in_place().unwrap();
+        let after_first = reads.done.load(Ordering::Relaxed);
+        assert!(
+            after_first >= bytes_read + 200 * 30,
+            "prepare_in_place should perform the deferred local-header scan ({bytes_read} -> {after_first})"
+        );
+        opened.format.prepare_in_place().unwrap();
+        let after_second = reads.done.load(Ordering::Relaxed);
+        assert_eq!(
+            after_first, after_second,
+            "second prepare_in_place should be cached"
+        );
+    }
+
+    #[test]
+    fn prepare_in_place_refuses_overlap_caused_by_large_local_extra_field() {
+        use ::zip::write::SimpleFileOptions;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("extra_overlap.zip");
+        {
+            let file = std::fs::File::create(&path).unwrap();
+            let mut w = ::zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            w.start_file("a.txt", opts).unwrap();
+            w.write_all(b"hello").unwrap();
+            w.start_file("b.txt", opts).unwrap();
+            w.write_all(b"world").unwrap();
+            w.finish().unwrap();
+        }
+        // Inflate entry 0's local header extra_len so its data_end overlaps entry 1,
+        // while keeping central-directory lower bound (header_start + 30 + compressed)
+        // below entry 1's header_start.
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert_eq!(&bytes[0..4], &LOCAL.to_le_bytes());
+        bytes[28..30].copy_from_slice(&64u16.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
+
+        let st = Arc::new(Storage::open(&path, false).unwrap());
+        // Read-only open passes the in-memory lower-bound screen.
+        let opened = open(&st, None, None).unwrap();
+        // Deferred in-place validation catches the exact local-header overlap.
+        let err = opened.format.prepare_in_place().unwrap_err();
+        assert!(format!("{err:#}").contains("overlap"), "{err:#}");
     }
 }

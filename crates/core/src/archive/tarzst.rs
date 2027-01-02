@@ -534,6 +534,11 @@ fn window_log(window: u64) -> u32 {
 
 enum DecodedZstd {
     Buffered(Vec<u8>),
+    Partial {
+        prefix: Vec<u8>,
+        decoder: Box<zstd::stream::read::Decoder<'static, BufReader<Bytes>>>,
+        window_bytes: usize,
+    },
     StreamSerial,
 }
 
@@ -541,6 +546,11 @@ impl DecodedZstd {
     fn byte_len(&self) -> usize {
         match self {
             DecodedZstd::Buffered(v) => v.len(),
+            DecodedZstd::Partial {
+                prefix,
+                window_bytes,
+                ..
+            } => prefix.len().saturating_add(*window_bytes),
             DecodedZstd::StreamSerial => 0,
         }
     }
@@ -592,7 +602,12 @@ fn decode_zstd_frame(
             break;
         }
         if out.len().saturating_add(n) > max_block_bytes {
-            return Ok(DecodedZstd::StreamSerial);
+            out.extend_from_slice(&chunk[..n]);
+            return Ok(DecodedZstd::Partial {
+                prefix: out,
+                decoder: Box::new(decoder),
+                window_bytes: usize::try_from(f.window).unwrap_or(usize::MAX),
+            });
         }
         out.extend_from_slice(&chunk[..n]);
     }
@@ -769,13 +784,6 @@ impl Feed for ZstdFeed {
             return Ok(0);
         }
         loop {
-            if self.decoder.is_some() || self.pending.is_some() {
-                let n = self.fill_serial(buf)?;
-                if n > 0 || self.ended {
-                    return Ok(n);
-                }
-                continue;
-            }
             if self.buf_active {
                 let avail = self.buf.len() - self.buf_pos;
                 let n = buf.len().min(avail);
@@ -785,10 +793,40 @@ impl Feed for ZstdFeed {
                     self.buf.clear();
                     self.buf_pos = 0;
                     self.buf_active = false;
-                    self.frame += 1;
-                    self.ended = self.frame == self.frames.len();
+                    if self.decoder.is_some() {
+                        // Probe one byte ahead so a Partial frame that ended
+                        // inside its overflow chunk verifies its checksum and
+                        // exposes `restartable` on the exact frame boundary.
+                        let mut probe = [0u8; 1];
+                        let more = self
+                            .decoder
+                            .as_mut()
+                            .expect("the frame's decoder is still open")
+                            .read(&mut probe)
+                            .with_context(|| {
+                                format!(
+                                    "reading the end of zstd frame {}; the archive is damaged",
+                                    self.frame_number()
+                                )
+                            })?;
+                        if more == 0 {
+                            self.finish()?;
+                        } else {
+                            self.pending = Some(probe[0]);
+                        }
+                    } else {
+                        self.frame += 1;
+                        self.ended = self.frame == self.frames.len();
+                    }
                 }
                 return Ok(n);
+            }
+            if self.decoder.is_some() || self.pending.is_some() {
+                let n = self.fill_serial(buf)?;
+                if n > 0 || self.ended {
+                    return Ok(n);
+                }
+                continue;
             }
             if let Some(prefetch) = self.prefetch.as_mut() {
                 match prefetch.recv(DecodedZstd::byte_len) {
@@ -809,6 +847,15 @@ impl Feed for ZstdFeed {
                         self.buf = data;
                         self.buf_pos = 0;
                         self.buf_active = true;
+                        continue;
+                    }
+                    Some(Ok(DecodedZstd::Partial {
+                        prefix, decoder, ..
+                    })) => {
+                        self.buf = prefix;
+                        self.buf_pos = 0;
+                        self.buf_active = !self.buf.is_empty();
+                        self.decoder = Some(*decoder);
                         continue;
                     }
                     Some(Ok(DecodedZstd::StreamSerial)) => {
@@ -1479,7 +1526,9 @@ mod tests {
         // Exact boundary stays buffered.
         match decode_zstd_frame(&known_storage, &known_frames[0], 0, payload.len()).unwrap() {
             DecodedZstd::Buffered(buf) => assert_eq!(buf, payload),
-            DecodedZstd::StreamSerial => panic!("expected buffered decode at exact budget"),
+            DecodedZstd::Partial { .. } | DecodedZstd::StreamSerial => {
+                panic!("expected buffered decode at exact budget")
+            }
         }
 
         // Above budget short-circuits before opening the decoder (even with corrupt body).
@@ -1502,7 +1551,7 @@ mod tests {
             DecodedZstd::StreamSerial
         ));
 
-        // Streaming frame without Frame_Content_Size falls back at runtime when exceeding budget.
+        // Streaming frame without Frame_Content_Size hands off prefix + live decoder.
         let mut streaming_bytes = Vec::new();
         {
             let mut enc = zstd::stream::write::Encoder::new(&mut streaming_bytes, 1).unwrap();
@@ -1520,15 +1569,122 @@ mod tests {
         .unwrap();
         assert_eq!(streaming_frames.len(), 1);
         assert_eq!(streaming_frames[0].content_size, None);
-        assert!(matches!(
-            decode_zstd_frame(
-                &streaming_storage,
-                &streaming_frames[0],
-                0,
-                payload.len() - 1
-            )
-            .unwrap(),
-            DecodedZstd::StreamSerial
-        ));
+        match decode_zstd_frame(
+            &streaming_storage,
+            &streaming_frames[0],
+            0,
+            payload.len() - 1,
+        )
+        .unwrap()
+        {
+            DecodedZstd::Partial {
+                mut prefix,
+                mut decoder,
+                window_bytes,
+            } => {
+                assert!(window_bytes >= streaming_frames[0].window as usize);
+                decoder.read_to_end(&mut prefix).unwrap();
+                decoder.finish_frame().unwrap();
+                assert_eq!(prefix, payload);
+            }
+            DecodedZstd::Buffered(_) | DecodedZstd::StreamSerial => {
+                panic!("expected partial handoff for oversized streaming frame")
+            }
+        }
+    }
+
+    #[test]
+    fn partial_handoff_reads_oversized_streaming_frames_once_with_exact_points() {
+        use std::io::Write;
+        use std::sync::atomic::Ordering;
+
+        // Build a tar payload split across 3 streaming zstd frames (no Frame_Content_Size).
+        // Each frame holds 96 KiB so a 64 KiB max_block_bytes triggers Partial handoff,
+        // and the final frame is 68 KiB (ends inside the second 64 KiB overflow chunk).
+        let mut tar_bytes = Vec::new();
+        {
+            let mut builder = tar::Builder::new(&mut tar_bytes);
+            for (i, size) in [(1, 90_000usize), (2, 90_000usize), (3, 70_000usize)] {
+                let data = vec![b'a' + (i as u8); size];
+                let mut header = tar::Header::new_gnu();
+                header.set_size(size as u64);
+                header.set_mode(0o644);
+                header.set_cksum();
+                builder
+                    .append_data(&mut header, format!("file{i}.bin"), &data[..])
+                    .unwrap();
+            }
+            builder.finish().unwrap();
+        }
+        let split1 = 96 * 1024;
+        let split2 = split1 + 96 * 1024;
+        let mut zst_bytes = Vec::new();
+        for slice in [
+            &tar_bytes[..split1],
+            &tar_bytes[split1..split2],
+            &tar_bytes[split2..],
+        ] {
+            let mut enc = zstd::stream::write::Encoder::new(&mut zst_bytes, 1).unwrap();
+            enc.include_checksum(true).unwrap();
+            enc.write_all(slice).unwrap();
+            enc.finish().unwrap();
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("streaming_multi.tar.zst");
+        std::fs::write(&path, &zst_bytes).unwrap();
+
+        type WalkResult = (Vec<(String, Vec<u8>)>, Vec<u64>, u64);
+        let walk_all = |threads: usize, max_block_bytes: usize| -> WalkResult {
+            let reads = Arc::new(crate::archive::storage::Reads::default());
+            let mut st = Storage::open(&path, false).unwrap();
+            st.count_reads(reads.clone());
+            let st = Arc::new(st);
+            let solid = Solid::new(st.clone(), None).unwrap();
+            let reads_after_open = reads.done.load(Ordering::Relaxed);
+            let mut walker =
+                Walker::new_with_threads(&solid, None, threads, max_block_bytes).unwrap();
+            let mut entries = Vec::new();
+            let mut points = Vec::new();
+            let mut current: Option<(String, Vec<u8>)> = None;
+            loop {
+                match walker.next(16 * 1024).unwrap() {
+                    crate::archive::targz::Event::Entry { item, .. } => {
+                        if let Some(prev) =
+                            current.replace((item.path.to_string_lossy().into_owned(), Vec::new()))
+                        {
+                            entries.push(prev);
+                        }
+                    }
+                    crate::archive::targz::Event::Data(chunk) => {
+                        current.as_mut().unwrap().1.extend_from_slice(chunk);
+                    }
+                    crate::archive::targz::Event::FileEnd => {}
+                    crate::archive::targz::Event::Point => {
+                        points.push(walker.point_byte().unwrap());
+                    }
+                    crate::archive::targz::Event::End => {
+                        if let Some(prev) = current.take() {
+                            entries.push(prev);
+                        }
+                        break;
+                    }
+                }
+            }
+            let walk_reads = reads.done.load(Ordering::Relaxed) - reads_after_open;
+            (entries, points, walk_reads)
+        };
+
+        let (serial_entries, serial_points, _) = walk_all(1, 64 * 1024);
+        let (par_entries, par_points, par_reads) = walk_all(2, 64 * 1024);
+
+        assert_eq!(par_entries, serial_entries);
+        assert_eq!(par_points, serial_points);
+        assert!(!par_points.is_empty());
+        assert_eq!(
+            par_reads,
+            zst_bytes.len() as u64,
+            "oversized streaming frames must be read exactly once (no double-decode)"
+        );
     }
 }

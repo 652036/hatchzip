@@ -462,3 +462,101 @@ fn entries_named_like_progress_files_are_refused() {
         assert!(!out.exists(), "{entry}: nothing should be written");
     }
 }
+
+/// A ZIP whose central directory looks non-overlapping, but whose first
+/// entry's local header has a large extra field that pushes its data into
+/// the second entry's local header, must still be refused by both in-place
+/// `extract` and `check` before modifying disk.
+#[test]
+fn overlapping_zip_from_large_local_extra_is_refused_by_extract_and_check() {
+    let tmp = TempDir::new().unwrap();
+    let archive = tmp.path().join("overlap.zip");
+
+    let make_local = |name: &[u8], extra_len: u16, data: &[u8]| -> Vec<u8> {
+        let crc = crc32fast::hash(data);
+        let mut h = Vec::new();
+        h.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        h.extend_from_slice(&20u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        h.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&extra_len.to_le_bytes());
+        h.extend_from_slice(name);
+        h.extend(std::iter::repeat_n(0u8, extra_len as usize));
+        h.extend_from_slice(data);
+        h
+    };
+    let make_cd = |name: &[u8], data: &[u8], offset: u32| -> Vec<u8> {
+        let crc = crc32fast::hash(data);
+        let mut h = Vec::new();
+        h.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        h.extend_from_slice(&20u16.to_le_bytes());
+        h.extend_from_slice(&20u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&crc.to_le_bytes());
+        h.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        h.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        h.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u16.to_le_bytes());
+        h.extend_from_slice(&0u32.to_le_bytes());
+        h.extend_from_slice(&offset.to_le_bytes());
+        h.extend_from_slice(name);
+        h
+    };
+
+    let mut bytes = Vec::new();
+    let local_a = make_local(b"a.txt", 40, b"first!");
+    let local_b = make_local(b"b.txt", 0, b"second");
+    // Place b.txt inside a.txt's local header + extra + data span, while
+    // leaving enough distance between header starts to pass the CD lower bound.
+    let offset_b = 30 + b"a.txt".len() + b"first!".len() + 10;
+    bytes.extend_from_slice(&local_a);
+    let cd_start = offset_b + local_b.len();
+    if bytes.len() < cd_start {
+        bytes.resize(cd_start, 0);
+    }
+    bytes[offset_b..offset_b + local_b.len()].copy_from_slice(&local_b);
+    let cd_off = bytes.len() as u32;
+    let cd_a = make_cd(b"a.txt", b"first!", 0);
+    let cd_b = make_cd(b"b.txt", b"second", offset_b as u32);
+    bytes.extend_from_slice(&cd_a);
+    bytes.extend_from_slice(&cd_b);
+    let cd_size = (cd_a.len() + cd_b.len()) as u32;
+    bytes.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&2u16.to_le_bytes());
+    bytes.extend_from_slice(&cd_size.to_le_bytes());
+    bytes.extend_from_slice(&cd_off.to_le_bytes());
+    bytes.extend_from_slice(&0u16.to_le_bytes());
+
+    fs::write(&archive, &bytes).unwrap();
+    let out = tmp.path().join("out");
+
+    // In-place extract refuses before touching disk.
+    refused(&archive, &out, "overlap");
+    assert!(!out.exists());
+
+    // `check` (which plans in-place extraction) also refuses without modifying disk.
+    let check = hatchzip(&["check", archive.to_str().unwrap()], &[]);
+    assert!(
+        !check.status.success(),
+        "check should refuse overlapping ZIP"
+    );
+    let stderr = String::from_utf8_lossy(&check.stderr);
+    assert!(stderr.contains("overlap"), "{stderr}");
+    assert_eq!(fs::read(&archive).unwrap(), bytes);
+    assert_no_side_files(&archive);
+}

@@ -241,9 +241,20 @@ impl Solid {
     /// Walks the archive using up to `threads` worker threads to decode
     /// independent xz blocks ahead of the tar parser.
     pub fn walk_with_threads(&self, from: Option<&Resume>, threads: usize) -> Result<Walker> {
-        Walker::new_with_threads(self, from, threads, parallel::DEFAULT_MAX_BLOCK_BYTES)
+        Walker::new_with_threads(self, from, threads, XZ_MAX_BLOCK_BYTES)
     }
 }
+
+/// Maximum uncompressed size of a single prefetched `.tar.xz` block.
+/// Standard `xz -T0` at default preset `-6` writes 24 MiB blocks (and `-7`
+/// writes 48 MiB blocks), so 64 MiB keeps common multi-block archives on the
+/// parallel prefetch path while falling back to serial streaming for huge blocks.
+const XZ_MAX_BLOCK_BYTES: usize = 64 * 1024 * 1024;
+
+/// Per-worker prefetch budget target for `.tar.xz`, clamped to
+/// `[parallel::DEFAULT_BYTE_BUDGET, XZ_MAX_BYTE_BUDGET]`.
+const XZ_BUDGET_PER_WORKER: usize = 48 * 1024 * 1024;
+const XZ_MAX_BYTE_BUDGET: usize = 256 * 1024 * 1024;
 
 /// Whether the xz stream opens with a tar header, reading only as far as the
 /// first one. Used to tell a nested `.tar.xz` from a compressed file that is
@@ -602,13 +613,20 @@ impl XzFeed {
         max_block_bytes: usize,
     ) -> Self {
         let remaining = blocks.len().saturating_sub(block);
-        let prefetch = if threads > 1 && remaining > 1 {
+        let any_prefetchable = blocks[block..]
+            .iter()
+            .any(|b| b.uncomp_len <= max_block_bytes as u64);
+        let prefetch = if threads > 1 && remaining > 1 && any_prefetchable {
+            let workers = threads.min(remaining);
+            let byte_budget = workers
+                .saturating_mul(XZ_BUDGET_PER_WORKER)
+                .clamp(parallel::DEFAULT_BYTE_BUDGET, XZ_MAX_BYTE_BUDGET);
             let p_storage = Arc::clone(&storage);
             let p_blocks = Arc::new(blocks.clone());
             Some(Prefetch::spawn(
                 remaining,
                 threads,
-                parallel::DEFAULT_BYTE_BUDGET,
+                byte_budget,
                 || (),
                 move |rel, _| {
                     let idx = block + rel;
@@ -1206,5 +1224,50 @@ mod tests {
         }
         let err = err.expect("corrupt block should fail");
         assert!(format!("{err:#}").contains("fails its"), "{err:#}");
+    }
+
+    #[test]
+    fn xz_block_cap_allows_24mib_blocks_and_skips_spawn_when_all_oversized() {
+        // Default `xz -T0` writes 24 MiB blocks, so the `.tar.xz` cap must
+        // allow them without falling back to serial decoding.
+        const { assert!(XZ_MAX_BLOCK_BYTES >= 24 * 1024 * 1024) };
+        assert_eq!(XZ_MAX_BLOCK_BYTES, 64 * 1024 * 1024);
+
+        let bytes = fixture("multi");
+        let xz = Xz::parse(&mut Cursor::new(bytes), bytes.len() as u64).unwrap();
+        let stream = &xz.streams[0];
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("multi.tar.xz");
+        std::fs::write(&path, bytes).unwrap();
+        let storage = Arc::new(Storage::open(&path, false).unwrap());
+
+        // When every remaining block exceeds max_block_bytes, XzFeed skips
+        // spawning Prefetch workers and decodes identically via serial path.
+        let feed_all_oversized = XzFeed::new(
+            storage.clone(),
+            stream.check,
+            stream.blocks.clone(),
+            0,
+            4,
+            1,
+        );
+        assert!(
+            feed_all_oversized.prefetch.is_none(),
+            "all-oversized stream should not spawn prefetch workers"
+        );
+
+        // With XZ_MAX_BLOCK_BYTES, multi-block archive uses Prefetch.
+        let feed_parallel = XzFeed::new(
+            storage,
+            stream.check,
+            stream.blocks.clone(),
+            0,
+            4,
+            XZ_MAX_BLOCK_BYTES,
+        );
+        assert!(
+            feed_parallel.prefetch.is_some(),
+            "multi-block stream within XZ_MAX_BLOCK_BYTES should spawn prefetch"
+        );
     }
 }

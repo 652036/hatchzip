@@ -4,7 +4,7 @@
 //! ZIP or 7z folder entry's header can be freed long before then, so the list
 //! is saved next to the journal before anything is extracted.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -43,16 +43,35 @@ pub fn of(units: &[Unit], out: &Path) -> Vec<Folder> {
     // A job holds its units last first.
     let mut in_order: Vec<&Unit> = units.iter().collect();
     in_order.sort_by_key(|u| u.start);
+    let absent_or_empty = fsutil::dir_absent_or_empty(out);
     let mut folders: Vec<Folder> = Vec::new();
     let mut at: HashMap<&Path, usize> = HashMap::new();
+    let mut missing: HashSet<&Path> = HashSet::new();
     for item in in_order.into_iter().flat_map(|u| &u.items) {
         if item.kind != Kind::Dir || (item.mode.is_none() && item.mtime.is_none()) {
             continue;
         }
-        let created = matches!(
-            fs::symlink_metadata(out.join(&item.path)),
-            Err(e) if e.kind() == io::ErrorKind::NotFound
-        );
+        let created = if absent_or_empty {
+            true
+        } else if item
+            .path
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+            .any(|p| missing.contains(p))
+        {
+            missing.insert(item.path.as_path());
+            true
+        } else {
+            let not_found = matches!(
+                fs::symlink_metadata(out.join(&item.path)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound
+            );
+            if not_found {
+                missing.insert(item.path.as_path());
+            }
+            not_found
+        };
         if !created {
             continue;
         }
