@@ -711,6 +711,29 @@ fn split_suffix(path: &Path) -> Option<(PathBuf, usize, u64)> {
     ))
 }
 
+/// Whether `path` has a filename matching any split-volume naming convention
+/// (`.001`, `.z01`..`.z100`, `.r00`..`.z99`), checked purely from its name
+/// without touching the filesystem.
+pub(crate) fn is_split_volume_name(path: &Path) -> bool {
+    if split_suffix(path).is_some() || zip_naming(path).is_some() {
+        return true;
+    }
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if stem.is_empty() {
+        return false;
+    }
+    let bytes = ext.as_bytes();
+    bytes.len() == 3
+        && matches!(bytes[0].to_ascii_lowercase(), b'r'..=b'z')
+        && bytes[1].is_ascii_digit()
+        && bytes[2].is_ascii_digit()
+}
+
 fn numbered(base: &Path, width: usize, n: u64) -> PathBuf {
     let mut s = base.as_os_str().to_owned();
     s.push(format!(".{n:0width$}"));

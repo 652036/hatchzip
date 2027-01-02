@@ -1367,10 +1367,6 @@ impl App {
             .as_ref()
             .map(|t| (t.nested.clone(), t.written.clone()))
             .unwrap_or_default();
-        let nested: Vec<PathBuf> = nested
-            .into_iter()
-            .filter(|p| hatchzip_core::archive::nested_kind(p).is_some())
-            .collect();
         if nested.is_empty() {
             return;
         }

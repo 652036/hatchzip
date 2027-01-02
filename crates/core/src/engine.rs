@@ -122,7 +122,7 @@ pub struct Job {
     /// see [`Job::check_case`]. A resumed run goes by what its journal
     /// recorded when it began, since a tar no longer lists the entries it
     /// has extracted.
-    case_clashes: Box<CaseClashes>,
+    case_clashes: OnceLock<CaseClashes>,
     /// The entries chosen, when only some are extracted.
     only: Option<Only>,
     /// True for a fresh open, false for a resumed job.
@@ -359,8 +359,10 @@ impl Job {
         password: Option<&str>,
         reads: Arc<Reads>,
     ) -> Result<Self> {
-        let mut job = Self::open_as_is(path, writable, password, reads)?;
-        job.case_clashes = Box::new(job.check_layout()?);
+        let job = Self::open_as_is(path, writable, password, reads)?;
+        if let Some(clashes) = job.check_layout(writable)? {
+            let _ = job.case_clashes.set(clashes);
+        }
         Ok(job)
     }
 
@@ -440,8 +442,11 @@ impl Job {
             job.restrict(only.clone());
         }
         job.started = journal.replace.as_ref().is_none_or(|r| r.moved);
-        job.case_clashes.recorded.clone_from(&journal.case_folders);
-        job.case_clashes.recorded_beyond_ascii = journal.case_beyond_ascii;
+        let _ = job.case_clashes.set(CaseClashes {
+            recorded: journal.case_folders.clone(),
+            recorded_beyond_ascii: journal.case_beyond_ascii,
+            ..Default::default()
+        });
         if let Some(r) = &journal.resume {
             // Only the highest uncommitted unit is ever streamed, so a point
             // for any other one means the journal and archive disagree.
@@ -561,7 +566,7 @@ impl Job {
             punch: OnceLock::new(),
             resume: None,
             started: false,
-            case_clashes: Box::default(),
+            case_clashes: OnceLock::new(),
             only: None,
             fresh: true,
         })
@@ -681,11 +686,54 @@ impl Job {
             .unwrap_or(unit)
     }
 
+    fn case_clashes(&self) -> &CaseClashes {
+        self.case_clashes
+            .get_or_init(|| self.compute_case_clashes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn case_clash_met_in(&self) -> Vec<PathBuf> {
+        self.case_clashes().met_in.keys().cloned().collect()
+    }
+
+    pub(crate) fn ensure_case_clashes(&self) {
+        let _ = self.case_clashes();
+    }
+
+    fn compute_case_clashes(&self) -> CaseClashes {
+        let key = |p: &Path| crate::fsutil::fold_name(&p.to_string_lossy());
+        let items = || self.units.iter().flat_map(|u| &u.items);
+        let mut folders: HashSet<&Path> = HashSet::new();
+        let mut non_dir_count = 0usize;
+        for item in items() {
+            if item.kind == Kind::Dir {
+                folders.insert(item.path.as_path());
+            } else {
+                non_dir_count += 1;
+            }
+            for parent in item.path.ancestors().skip(1) {
+                if parent.as_os_str().is_empty() || !folders.insert(parent) {
+                    break;
+                }
+            }
+        }
+        let mut names: Vec<(String, &Path, bool)> =
+            Vec::with_capacity(non_dir_count + folders.len());
+        names.extend(
+            items()
+                .filter(|i| i.kind != Kind::Dir)
+                .map(|i| (key(&i.path), i.path.as_path(), true)),
+        );
+        names.extend(folders.into_iter().map(|f| (key(f), f, false)));
+        names.sort_unstable();
+        CaseClashes::of(&names)
+    }
+
     /// Refuses entries that differ only in case, unless the folder where
     /// their names meet is known to keep them apart. Anywhere else they
     /// would be one file, and would race inside a parallel batch.
     pub(crate) fn check_case(&self, out: &Path) -> Result<()> {
-        let clashes = &self.case_clashes;
+        let clashes = self.case_clashes();
         check_case_record(out, &clashes.recorded, clashes.recorded_beyond_ascii)?;
         if let Some((a, b)) = clashes.beyond_ascii.as_ref().filter(|_| normalizes_names()) {
             bail!(
@@ -722,11 +770,11 @@ impl Job {
 
     /// What a run has to record: see [`Journal::case_folders`].
     pub(crate) fn case_folders(&self) -> Vec<PathBuf> {
-        self.case_clashes.met_in.keys().cloned().collect()
+        self.case_clashes().met_in.keys().cloned().collect()
     }
 
     pub(crate) fn case_beyond_ascii(&self) -> bool {
-        self.case_clashes.beyond_ascii.is_some()
+        self.case_clashes().beyond_ascii.is_some()
     }
 
     /// Refuses entries that can't all be created where the archive puts
@@ -742,8 +790,7 @@ impl Job {
     /// Only a fresh archive is checked: a resumed run no longer lists the
     /// entries it has extracted, and one an older release started on has to
     /// stay resumable and restorable.
-    fn check_layout(&self) -> Result<CaseClashes> {
-        let key = |p: &Path| crate::fsutil::fold_name(&p.to_string_lossy());
+    fn check_layout(&self, compute_case_clashes: bool) -> Result<Option<CaseClashes>> {
         let items = || self.units.iter().flat_map(|u| &u.items);
         // Every file is first written under its name plus PART_SUFFIX, and
         // progress files use PROGRESS_SUFFIXES. Check both in one pass while
@@ -803,7 +850,12 @@ impl Job {
                 if parent.as_os_str().is_empty() {
                     break;
                 }
-                folders.entry(parent).or_insert(Some(&item.path));
+                match folders.entry(parent) {
+                    std::collections::hash_map::Entry::Occupied(_) => break,
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        slot.insert(Some(&item.path));
+                    }
+                }
             }
         }
         let files: Option<HashSet<&Path>> = has_hard_links.then(|| {
@@ -848,6 +900,10 @@ impl Job {
                 );
             }
         }
+        if !compute_case_clashes {
+            return Ok(None);
+        }
+        let key = |p: &Path| crate::fsutil::fold_name(&p.to_string_lossy());
         let mut names: Vec<(String, &Path, bool)> =
             Vec::with_capacity(non_dir_count + folders.len());
         names.extend(
@@ -857,7 +913,7 @@ impl Job {
         );
         names.extend(folders.keys().map(|f| (key(f), *f, false)));
         names.sort_unstable();
-        Ok(CaseClashes::of(&names))
+        Ok(Some(CaseClashes::of(&names)))
     }
 
     /// `Some(punch)` if holes punched in the archive give its space back.
@@ -956,6 +1012,12 @@ impl Job {
                 )
             })
         })
+    }
+
+    /// Runs format-specific checks deferred from read-only open before
+    /// in-place extraction or an in-place check.
+    pub(crate) fn prepare_in_place(&self) -> Result<()> {
+        self.format.prepare_in_place()
     }
 
     pub fn item_count(&self) -> usize {
@@ -2360,9 +2422,10 @@ fn make_final_links(links: &[Link], out: &Path) -> Result<()> {
 /// failed and why. Links that were made are made again by the next call,
 /// replacing themselves.
 pub(crate) fn make_links(links: &[Link], out: &Path) -> Result<()> {
+    let mut dirs = DirCache::new(out);
     let failed: Vec<(&Link, anyhow::Error)> = links
         .iter()
-        .filter_map(|link| make_link(link, out).err().map(|e| (link, e)))
+        .filter_map(|link| make_link(link, out, &mut dirs).err().map(|e| (link, e)))
         .collect();
     if failed.is_empty() {
         return Ok(());
@@ -2389,10 +2452,10 @@ pub(crate) fn make_links(links: &[Link], out: &Path) -> Result<()> {
     Err(anyhow!(msg))
 }
 
-fn make_link(link: &Link, out: &Path) -> Result<()> {
+fn make_link(link: &Link, out: &Path, dirs: &mut DirCache) -> Result<()> {
     // A run an older release started may hold a link inside another link.
     // Going through it would write outside the output folder.
-    if let Some(via) = link_on_the_way(out, &link.path) {
+    if let Some(via) = dirs.link_on_the_way(&link.path) {
         bail!(
             "'{}' is a link, and this one would be created through it",
             via.display()
@@ -2402,11 +2465,9 @@ fn make_link(link: &Link, out: &Path) -> Result<()> {
     if fs::symlink_metadata(&path).is_ok_and(|m| m.is_dir()) {
         bail!("a folder already exists at this location");
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    dirs.ensure_parent(&link.path)?;
     if link.hard {
-        if let Some(via) = link_on_the_way(out, &link.target) {
+        if let Some(via) = dirs.link_on_the_way(&link.target) {
             bail!(
                 "'{}' is a link, and the target would be reached through it",
                 via.display()
@@ -2422,18 +2483,64 @@ fn make_link(link: &Link, out: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The first folder on the way to `rel` inside `out` that is really a link.
-pub(crate) fn link_on_the_way(out: &Path, rel: &Path) -> Option<PathBuf> {
-    let mut ancestors: Vec<&Path> = rel
-        .ancestors()
-        .skip(1)
-        .filter(|p| !p.as_os_str().is_empty())
-        .collect();
-    ancestors.reverse();
-    ancestors
-        .into_iter()
-        .find(|p| fs::symlink_metadata(out.join(p)).is_ok_and(|m| m.is_symlink()))
-        .map(Path::to_path_buf)
+/// Per-pass cache of verified real directories rooted at a single folder.
+/// Only confirmed non-symlink directories are cached; missing paths, symlinks,
+/// and newly created link paths are never inserted.
+pub(crate) struct DirCache {
+    root: PathBuf,
+    dirs: HashSet<PathBuf>,
+}
+
+impl DirCache {
+    pub(crate) fn new(root: &Path) -> Self {
+        Self {
+            root: root.to_path_buf(),
+            dirs: HashSet::new(),
+        }
+    }
+
+    /// The first folder on the way to `rel` inside `self.root` that is really
+    /// a link, checking ancestors shallowest-first without allocating a `Vec`.
+    pub(crate) fn link_on_the_way(&mut self, rel: &Path) -> Option<PathBuf> {
+        let parent = rel.parent()?;
+        if parent.as_os_str().is_empty() {
+            return None;
+        }
+        let mut prefix = PathBuf::new();
+        for comp in parent.components() {
+            prefix.push(comp);
+            if self.dirs.contains(&prefix) {
+                continue;
+            }
+            if let Ok(m) = fs::symlink_metadata(self.root.join(&prefix)) {
+                if m.is_symlink() {
+                    return Some(prefix);
+                }
+                if m.is_dir() {
+                    self.dirs.insert(prefix.clone());
+                }
+            }
+        }
+        None
+    }
+
+    /// Creates the parent directory of `rel` inside `self.root` when it is not
+    /// already cached, then caches the parent and its ancestors.
+    pub(crate) fn ensure_parent(&mut self, rel: &Path) -> io::Result<()> {
+        let Some(parent) = rel.parent().filter(|p| !p.as_os_str().is_empty()) else {
+            return Ok(());
+        };
+        if self.dirs.contains(parent) {
+            return Ok(());
+        }
+        fs::create_dir_all(self.root.join(parent))?;
+        let mut prefix = PathBuf::new();
+        for comp in parent.components() {
+            prefix.push(comp);
+            self.dirs.insert(prefix.clone());
+        }
+        Ok(())
+    }
 }
 
 /// Reuses `BUF_SIZE` scratch buffers across batches without keeping format
@@ -3008,7 +3115,7 @@ mod tests {
             .map(|(i, name)| unit(i as u64, name, 1))
             .collect();
         let job = Job::build(storage, opened(units, 64), 64).unwrap();
-        let clashes = job.check_layout().unwrap();
+        let clashes = job.check_layout(true).unwrap().unwrap();
         assert_eq!(clashes.met_in.keys().collect::<Vec<_>>(), [Path::new("")]);
     }
 
@@ -3308,7 +3415,7 @@ mod tests {
         // Mixed-case progress suffix is rejected.
         let u = vec![unit(10, "dir/foo.HATCHZIP-TAIL", 1)];
         let job = Job::build(storage.clone(), opened(u, 40), 64).unwrap();
-        let err = job.check_layout().err().unwrap();
+        let err = job.check_layout(true).err().unwrap();
         assert!(err.to_string().contains(".hatchzip-tail"), "{err:#}");
 
         // PART_SUFFIX takes precedence over PROGRESS_SUFFIXES when both appear.
@@ -3317,7 +3424,7 @@ mod tests {
             unit(20, "dir/b.HATCHZIP-PART", 1),
         ];
         let job = Job::build(storage.clone(), opened(u, 40), 64).unwrap();
-        let err = job.check_layout().err().unwrap();
+        let err = job.check_layout(true).err().unwrap();
         assert!(err.to_string().contains(".hatchzip-part"), "{err:#}");
 
         // Valid hardlink target succeeds; missing hardlink target is rejected.
@@ -3330,7 +3437,7 @@ mod tests {
             mode: None,
         });
         let job = Job::build(storage.clone(), opened(vec![with_link], 40), 64).unwrap();
-        assert!(job.check_layout().is_ok());
+        assert!(job.check_layout(true).is_ok());
 
         let mut bad_link = unit(10, "a.txt", 1);
         bad_link.items.push(Item {
@@ -3341,13 +3448,105 @@ mod tests {
             mode: None,
         });
         let job = Job::build(storage, opened(vec![bad_link], 40), 64).unwrap();
-        let err = job.check_layout().err().unwrap();
+        let err = job.check_layout(true).err().unwrap();
         assert!(
             err.to_string().contains("not a file in the archive"),
             "{err:#}"
         );
 
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn read_only_open_defers_case_clashes_until_needed() {
+        use ::zip::write::SimpleFileOptions;
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().unwrap();
+        let archive = dir.path().join("clashes.zip");
+        {
+            let file = fs::File::create(&archive).unwrap();
+            let mut w = ::zip::ZipWriter::new(file);
+            let opts = SimpleFileOptions::default();
+            w.start_file("sub/Readme.txt", opts).unwrap();
+            w.write_all(b"a").unwrap();
+            w.start_file("sub/readme.txt", opts).unwrap();
+            w.write_all(b"b").unwrap();
+            w.finish().unwrap();
+        }
+        let ro = Job::open(&archive, false, None, Arc::default()).unwrap();
+        assert!(
+            ro.case_clashes.get().is_none(),
+            "read-only open should leave case_clashes uninitialized"
+        );
+        assert_eq!(ro.case_folders(), vec![PathBuf::from("sub")]);
+        assert!(ro.case_clashes.get().is_some());
+
+        let rw = Job::open(&archive, true, None, Arc::default()).unwrap();
+        assert!(rw.case_clashes.get().is_some());
+        assert_eq!(rw.case_folders(), vec![PathBuf::from("sub")]);
+    }
+
+    #[test]
+    fn dir_cache_caches_real_dirs_and_make_links_blocks_same_batch_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let out = dir.path().join("out");
+        let outside = dir.path().join("outside");
+        let real_sub = PathBuf::from("real").join("sub");
+        let created_deep = PathBuf::from("created").join("deep");
+        fs::create_dir_all(out.join(&real_sub)).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let mut cache = DirCache::new(&out);
+        assert_eq!(cache.link_on_the_way(&real_sub.join("file.txt")), None);
+        assert!(cache.dirs.contains(Path::new("real")));
+        assert!(cache.dirs.contains(&real_sub));
+        // Missing paths are never cached.
+        assert_eq!(
+            cache.link_on_the_way(&PathBuf::from("missing").join("a").join("b.txt")),
+            None
+        );
+        assert!(!cache.dirs.contains(Path::new("missing")));
+        // ensure_parent creates and caches the parent chain.
+        cache.ensure_parent(&created_deep.join("file.txt")).unwrap();
+        assert!(cache.dirs.contains(Path::new("created")));
+        assert!(cache.dirs.contains(&created_deep));
+
+        // Symlink ancestor is refused by DirCache.
+        if platform::create_dir_symlink(&out.join("escape"), &outside).is_ok() {
+            let mut cache2 = DirCache::new(&out);
+            assert_eq!(
+                cache2.link_on_the_way(&PathBuf::from("escape").join("inside").join("file.txt")),
+                Some(PathBuf::from("escape"))
+            );
+        }
+
+        // make_links must reject a second link placed inside a symlink created
+        // earlier in the same batch (never caching link.path as a real dir).
+        let out2 = dir.path().join("out2");
+        fs::create_dir_all(&out2).unwrap();
+        let links = vec![
+            Link {
+                path: PathBuf::from("hop"),
+                target: outside.clone(),
+                hard: false,
+            },
+            Link {
+                path: PathBuf::from("hop").join("evil"),
+                target: PathBuf::from("x"),
+                hard: false,
+            },
+        ];
+        // On platforms where create_symlink creates a real symlink (Unix),
+        // the second link is refused as going through `hop`.
+        let res = make_links(&links, &out2);
+        if fs::symlink_metadata(out2.join("hop")).is_ok_and(|m| m.is_symlink()) {
+            let err = res.unwrap_err();
+            assert!(
+                format!("{err:#}").contains("would be created through it"),
+                "{err:#}"
+            );
+        }
     }
 
     #[test]

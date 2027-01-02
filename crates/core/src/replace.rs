@@ -46,18 +46,68 @@ pub fn folder(out: &Path) -> PathBuf {
 /// Files and links at the paths entries of `job` are extracted to, relative
 /// to `out`. A folder at one of them is refused when the archive is opened.
 pub(crate) fn found(job: &Job, out: &Path) -> Vec<PathBuf> {
-    // Nothing can be under a folder that isn't there, and looking for every
-    // entry below it costs a failing stat each on Windows.
-    if !out.exists() {
+    // Nothing can be under a folder that isn't there or is empty, and looking
+    // for every entry below it costs a failing stat each on Windows.
+    if fsutil::dir_absent_or_empty(out) {
         return Vec::new();
     }
-    job.units
+    let mut present_dirs: HashSet<&Path> = HashSet::new();
+    let mut missing_dirs: HashSet<&Path> = HashSet::new();
+    let mut pending: Vec<&Path> = Vec::new();
+    let mut out_paths = Vec::new();
+    for item in job
+        .units
         .iter()
         .flat_map(|u| &u.items)
         .filter(|i| i.kind != Kind::Dir)
-        .filter(|i| fs::symlink_metadata(out.join(&i.path)).is_ok_and(|m| !m.is_dir()))
-        .map(|i| i.path.clone())
-        .collect()
+    {
+        pending.clear();
+        let mut under_missing = false;
+        for parent in item
+            .path
+            .ancestors()
+            .skip(1)
+            .filter(|p| !p.as_os_str().is_empty())
+        {
+            if missing_dirs.contains(parent) {
+                under_missing = true;
+                break;
+            }
+            if present_dirs.contains(parent) {
+                break;
+            }
+            pending.push(parent);
+        }
+        if under_missing {
+            for parent in pending.drain(..) {
+                missing_dirs.insert(parent);
+            }
+            continue;
+        }
+        let mut parent_missing = false;
+        while let Some(parent) = pending.pop() {
+            match fs::symlink_metadata(out.join(parent)) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    missing_dirs.insert(parent);
+                    for rest in pending.drain(..) {
+                        missing_dirs.insert(rest);
+                    }
+                    parent_missing = true;
+                    break;
+                }
+                _ => {
+                    present_dirs.insert(parent);
+                }
+            }
+        }
+        if parent_missing {
+            continue;
+        }
+        if fs::symlink_metadata(out.join(&item.path)).is_ok_and(|m| !m.is_dir()) {
+            out_paths.push(item.path.clone());
+        }
+    }
+    out_paths
 }
 
 /// Refuses, before anything is touched, what would keep the files `found`
@@ -152,12 +202,13 @@ pub(crate) fn set_aside(job: &Job, out: &Path) -> Result<()> {
             aside.display()
         );
     }
+    let mut dirs = engine::DirCache::new(&aside);
     for rel in found(job, out) {
         let from = out.join(&rel);
         let to = aside.join(&rel);
         // The open checked the way to every entry; this is the way into
         // the folder, which a crashed run left for anyone to change.
-        if let Some(via) = engine::link_on_the_way(&aside, &rel) {
+        if let Some(via) = dirs.link_on_the_way(&rel) {
             bail!(
                 "{} is a link, and {} would be moved through it. Nothing was extracted",
                 aside.join(via).display(),
@@ -165,7 +216,8 @@ pub(crate) fn set_aside(job: &Job, out: &Path) -> Result<()> {
             );
         }
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            dirs.ensure_parent(&rel)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
         if fs::symlink_metadata(&to).is_ok() {
             bail!(
@@ -201,17 +253,18 @@ pub(crate) fn put_back(out: &Path, over: bool) -> Result<usize> {
     let mut files = Vec::new();
     walk(&aside, &aside, &mut files)?;
     let mut stay = 0;
+    let mut dirs = engine::DirCache::new(out);
     for rel in &files {
         let from = aside.join(rel);
         let to = out.join(rel);
-        if engine::link_on_the_way(out, rel).is_some() {
+        if dirs.link_on_the_way(rel).is_some() {
             stay += 1;
             continue;
         }
         match fs::symlink_metadata(&to) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
                 if let Some(parent) = to.parent() {
-                    fs::create_dir_all(parent)
+                    dirs.ensure_parent(rel)
                         .with_context(|| format!("creating {}", parent.display()))?;
                 }
             }
@@ -242,6 +295,7 @@ pub(crate) fn settle(out: &Path, r: &Replace) -> Result<()> {
     let aside = folder(out);
     let chosen = r.keep.iter().map(|p| (p, false));
     let mut done: Vec<&Path> = Vec::new();
+    let mut dirs = engine::DirCache::new(out);
     for (rel, both) in chosen.chain(r.both.iter().map(|p| (p, true))) {
         let from = aside.join(rel);
         if fs::symlink_metadata(&from).is_err() {
@@ -249,7 +303,7 @@ pub(crate) fn settle(out: &Path, r: &Replace) -> Result<()> {
             continue;
         }
         let to = out.join(rel);
-        if let Some(via) = engine::link_on_the_way(out, rel) {
+        if let Some(via) = dirs.link_on_the_way(rel) {
             bail!(
                 "{} could not be put back: {} is a link. It is kept in {}. Remove the link, then \
                  resume the extraction to finish",
@@ -259,7 +313,8 @@ pub(crate) fn settle(out: &Path, r: &Replace) -> Result<()> {
             );
         }
         if let Some(parent) = to.parent() {
-            fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+            dirs.ensure_parent(rel)
+                .with_context(|| format!("creating {}", parent.display()))?;
         }
         if both && fs::symlink_metadata(&to).is_ok() {
             let beside = free_name(&to);

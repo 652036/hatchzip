@@ -26,6 +26,17 @@ pub fn same_filesystem(a: &Path, b: &Path) -> bool {
     platform::same_filesystem(&existing_ancestor(a), &existing_ancestor(b))
 }
 
+/// Returns `true` when `path` does not exist (`NotFound`) or is an empty
+/// directory. Returns `false` for populated directories and for any error
+/// other than `NotFound` (such as `PermissionDenied` or `NotADirectory`) so
+/// callers preserve existing refusal paths.
+pub(crate) fn dir_absent_or_empty(path: &Path) -> bool {
+    match fs::read_dir(path) {
+        Ok(mut entries) => entries.next().is_none(),
+        Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+    }
+}
+
 /// A name as a filesystem that folds names may see it: decomposed, with full
 /// case folding (`ß` and `SS`, `ſ` and `s`, `ﬁ` and `fi`, the Kelvin sign and
 /// `k`), and decomposed again, since folding can produce new combinations.

@@ -1,6 +1,7 @@
 mod cli;
 mod json;
 
+use std::collections::HashSet;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -1059,6 +1060,7 @@ fn extract_all(target: Target, mut opts: Options) -> Result<u8> {
             // skip choices must not touch the files it left.
             nested_opts.replace = false;
             nested_opts.skip_existing = false;
+            nested_opts.nested = false;
             // One summary for the phase, not one per archive.
             nested_opts.several = true;
             // The list above was the confirmation; each one is not asked
@@ -1223,7 +1225,7 @@ fn extract(
         }
     }
     let (state, paths) = open(archive, output, opts.only.as_deref(), true, secret)?;
-    let mut kept: Vec<PathBuf> = Vec::new();
+    let mut kept: HashSet<PathBuf> = HashSet::new();
     let (job, journal) = match state {
         State::Orphan(mut journal) => {
             if let Some(warning) = engine::finish_orphaned(&mut journal, &paths)? {
@@ -1270,8 +1272,8 @@ fn extract(
                 );
             }
             let found = session::existing(&job, &out)?;
-            if opts.skip_existing {
-                kept.clone_from(&found);
+            if opts.nested && opts.skip_existing {
+                kept.extend(found.iter().cloned());
             }
             if !found.is_empty() && !opts.replace && !opts.skip_existing {
                 return Err(refuse_existing(&out, &found));
@@ -1348,13 +1350,19 @@ fn extract(
     // Every file this run may write, before the job moves into the run. Only
     // these are candidates for --nested: a folder scan would find archives
     // the person already had there.
-    let candidates: Vec<PathBuf> = job
-        .units
-        .iter()
-        .flat_map(|u| &u.items)
-        .filter(|i| i.kind == hatchzip_core::archive::Kind::File)
-        .map(|i| i.path.clone())
-        .collect();
+    let candidates: Vec<PathBuf> = if opts.nested {
+        job.units
+            .iter()
+            .flat_map(|u| &u.items)
+            .filter(|i| {
+                i.kind == hatchzip_core::archive::Kind::File
+                    && hatchzip_core::archive::may_be_nested_candidate(&i.path)
+            })
+            .map(|i| i.path.clone())
+            .collect()
+    } else {
+        Vec::new()
+    };
     let (b1, b2) = (bar.clone(), bar.clone());
     let run = Run {
         job,
@@ -1385,11 +1393,15 @@ fn extract(
                 entries(count),
                 output.display()
             );
-            let written = candidates
-                .into_iter()
-                .filter(|p| !kept.contains(p))
-                .filter_map(|p| std::path::absolute(output.join(p)).ok())
-                .collect();
+            let written = if opts.nested {
+                candidates
+                    .into_iter()
+                    .filter(|p| !kept.contains(p))
+                    .filter_map(|p| std::path::absolute(output.join(p)).ok())
+                    .collect()
+            } else {
+                Vec::new()
+            };
             Ok(Ended::Extracted { output, written })
         }
         Ok(Outcome::Paused) => {

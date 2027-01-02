@@ -243,6 +243,12 @@ pub trait Format: Send + Sync {
     fn prove_password(&self) -> Result<()> {
         Ok(())
     }
+
+    /// Runs any deferred validation required before in-place extraction or
+    /// an in-place check (such as exact local-header overlap verification).
+    fn prepare_in_place(&self) -> Result<()> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -798,6 +804,25 @@ pub fn detect(path: &Path) -> Option<&'static str> {
     None
 }
 
+/// Pure, I/O-free filename pre-filter matching every archive extension
+/// recognized by [`nested_kind`] and every split-volume naming pattern used
+/// by [`crate::session::volumes_written`].
+pub fn may_be_nested_candidate(path: &Path) -> bool {
+    if storage::is_split_volume_name(path) {
+        return true;
+    }
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    let lower = name.to_string_lossy().to_ascii_lowercase();
+    [
+        ".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".taz", ".tar.xz", ".txz", ".tar.zst", ".tzst",
+        ".tar.bz2", ".tbz2", ".tbz", ".rar",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
+}
+
 /// The format `path` holds if its name claims an archive format and its
 /// signature agrees. Both matter: `.jar`, `.docx`, `.pk3` and `.apk` are
 /// ZIPs, and `.ova` and `.gem` are tars, and none of them should be offered.
@@ -1097,5 +1122,65 @@ mod scan_tests {
         assert!(defaults.max_entries.unwrap() >= 1_000_000);
         // 1 MiB compressed `.tar.xz` sparse image can expand well past 512 MiB.
         assert!(defaults.byte_limit(1 << 20).unwrap() >= 64u64 << 30);
+    }
+
+    #[test]
+    fn may_be_nested_candidate_matches_supported_archives_and_split_volumes() {
+        let accepted = [
+            "a.zip",
+            "A.ZIP",
+            "dir/a.7z",
+            "a.tar",
+            "a.tar.gz",
+            "a.tgz",
+            "a.taz",
+            "a.tar.xz",
+            "a.txz",
+            "a.tar.zst",
+            "a.tzst",
+            "a.tar.bz2",
+            "a.tbz2",
+            "a.tbz",
+            "a.rar",
+            "a.part01.rar",
+            "a.part2.RAR",
+            "a.z01",
+            "a.z99",
+            "a.z100",
+            "a.Z02",
+            "a.r00",
+            "a.r99",
+            "a.s00",
+            "a.z00",
+            "a.z99",
+            "a.7z.001",
+            "a.tar.gz.002",
+            "a.zip.001",
+        ];
+        for name in accepted {
+            assert!(
+                may_be_nested_candidate(Path::new(name)),
+                "expected candidate match for {name}"
+            );
+        }
+        let rejected = [
+            "readme.txt",
+            "photo.jpg",
+            "app.jar",
+            "doc.docx",
+            "archive.123",
+            "plain",
+            ".z01",
+            ".r00",
+            "file.r0",
+            "file.z001",
+            "file.q00",
+        ];
+        for name in rejected {
+            assert!(
+                !may_be_nested_candidate(Path::new(name)),
+                "expected non-candidate for {name}"
+            );
+        }
     }
 }

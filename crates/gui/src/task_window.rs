@@ -124,13 +124,12 @@ pub(crate) fn nested_job(
     keep_free: u64,
     verify_first: bool,
 ) -> (Task, Request) {
-    let primary = session::locate(archive).map_or_else(|_| archive.to_path_buf(), |(p, _)| p);
-    let name = primary
+    let name = archive
         .file_name()
         .unwrap_or_default()
         .to_string_lossy()
         .into_owned();
-    let out = session::default_output(&primary);
+    let out = session::default_output(archive);
     (
         Task::extract(&name, Some(&out), keep_archive),
         Request::Extract {
@@ -239,20 +238,19 @@ fn build_in(
     let keep = args.keep_archive || settings.keep_archive;
     let parent_output = parent_output.clone();
     ui.on_extract_inside(move || {
-        // Remember the parent before the queue below replaces it.
-        *parent_output.borrow_mut() = r.task.borrow().as_ref().and_then(|t| t.output.clone());
-        let keep = r.task.borrow().as_ref().map_or(keep, |t| t.keeps_archive());
-        let keep_free = r.keep_free().unwrap_or(settings.keep_free);
         let (nested, written) = r
             .task
             .borrow()
             .as_ref()
             .map(|t| (t.nested.clone(), t.written.clone()))
             .unwrap_or_default();
-        let nested = nested
-            .into_iter()
-            .filter(|p| hatchzip_core::archive::nested_kind(p).is_some())
-            .collect::<Vec<_>>();
+        if nested.is_empty() {
+            return;
+        }
+        // Remember the parent before the queue below replaces it.
+        *parent_output.borrow_mut() = r.task.borrow().as_ref().and_then(|t| t.output.clone());
+        let keep = r.task.borrow().as_ref().map_or(keep, |t| t.keeps_archive());
+        let keep_free = r.keep_free().unwrap_or(settings.keep_free);
         let password = r.password();
         let jobs = nested
             .iter()
@@ -339,5 +337,38 @@ mod tests {
             output_for(&TaskKind::ExtractFiles(Some(chosen.clone())), primary, &s),
             Some(chosen)
         );
+    }
+
+    #[test]
+    fn nested_job_builds_without_touching_disk() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+
+        // Non-existent path proves nested_job does not call session::locate
+        // or perform filesystem I/O on the UI thread.
+        let base = PathBuf::from("nonexistent").join("hatchzip-ui-test");
+        let path = base.join("game.7z.001");
+        let expected_out = base.join("game");
+        let written: Arc<HashSet<PathBuf>> = Arc::default();
+        let (task, request) = nested_job(&path, written, true, 1024, false);
+        assert_eq!(task.output, Some(expected_out.clone()));
+        assert!(task.keeps_archive());
+        match request {
+            Request::Extract {
+                archive,
+                output,
+                keep_archive,
+                keep_free,
+                nested,
+                ..
+            } => {
+                assert_eq!(archive, path);
+                assert_eq!(output, Output::Computed(expected_out));
+                assert!(keep_archive);
+                assert_eq!(keep_free, 1024);
+                assert!(nested.is_some());
+            }
+            _ => panic!("expected Extract request"),
+        }
     }
 }
